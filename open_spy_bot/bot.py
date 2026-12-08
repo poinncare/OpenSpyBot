@@ -35,6 +35,8 @@ DEMO_TEXT = (
 WELCOME_BUTTONS = {'inline_keyboard': [
     [{'text': 'Подключить', 'url': 'tg://settings/edit'}],
     [{'text': 'Демонстрация работы бота', 'callback_data': 'demo'}],
+    [{'text': 'GitHub', 'url': 'https://github.com/poinncare/OpenSpyBot',
+      'icon_custom_emoji_id': '5400266710034949324'}],
 ]}
 
 
