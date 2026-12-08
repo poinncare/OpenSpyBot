@@ -1,4 +1,8 @@
-# Open Spy Bot
+<p align="center">
+  <img src="assets/openspybot-icon.png" alt="Логотип Open Spy Bot" width="180">
+</p>
+
+<h1 align="center">Open Spy Bot</h1>
 
 Telegram-бот присылает уведомления о правках и удалениях обычных текстовых сообщений в личных чатах с согласия собеседника. Код открыт для проверки, бота можно запустить у себя. Буфер сообщений хранится только в памяти до 24 часов. Вдохновлено [@DialogSpyBot](https://t.me/DialogSpyBot).
 
