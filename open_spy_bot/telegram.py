@@ -1,3 +1,5 @@
+import json
+
 import httpx
 
 
@@ -16,9 +18,15 @@ class Telegram:
         self.url = f'https://api.telegram.org/bot{token}'
         self.http = http
 
-    async def call(self, method: str, **params):
+    async def call(self, method: str, *, files=None, **params):
         try:
-            response = await self.http.post(f'{self.url}/{method}', json=params)
+            url = f'{self.url}/{method}'
+            if files:
+                fields = {key: value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                          for key, value in params.items()}
+                response = await self.http.post(url, data=fields, files=files)
+            else:
+                response = await self.http.post(url, json=params)
             data = response.json()
         except (httpx.HTTPError, ValueError):
             raise TelegramError(method) from None

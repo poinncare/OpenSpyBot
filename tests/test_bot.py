@@ -1,144 +1,266 @@
+import asyncio
+import html
 import json
+import re
 import unittest
 from hashlib import sha256
+from unittest.mock import patch
 
 import httpx
 
-from open_spy_bot.__main__ import create_app
-from open_spy_bot.bot import RETENTION
+from open_spy_bot.__main__ import create_app, parse_chat_ids
 
-OWNER, PEER = 101, 102
-SECRET = 'local-test-only-secret-value-0000'
-
-
-def connection(update_id, *, rights=None, enabled=True):
-    return {'update_id': update_id, 'business_connection': {
-        'id': 'connection', 'user': {'id': OWNER}, 'is_enabled': enabled, 'rights': rights or {},
-    }}
+OWNER = 100001
+PEER = 100002
+OTHER = 100003
+EXCLUDED = 100004
+SECRET = 'test-webhook-secret-value-0123456789'
+EVENTS = {'business_connection', 'business_message', 'edited_business_message', 'deleted_business_messages'}
 
 
-def business(update_id, text='Пример <текста>', *, edited=False, protected=False, message_id=42, peer=PEER):
+def connection(connection_id='test-connection', owner=OWNER, *, enabled=True, rights=None):
+    data = {'id': connection_id, 'user': {'id': owner, 'first_name': 'Owner', 'is_bot': False},
+            'user_chat_id': owner, 'date': 1760000000, 'is_enabled': enabled}
+    if rights is not None:
+        data['rights'] = rights
+    return data
+
+
+def message(update_id, *, chat_id=PEER, message_id=501, text='Первый <текст> & слово',
+            username='sender_one', edited=False, connection_id='test-connection', **fields):
     kind = 'edited_business_message' if edited else 'business_message'
-    return {'update_id': update_id, kind: {
-        'business_connection_id': 'connection', 'message_id': message_id,
-        'chat': {'id': peer, 'type': 'private'}, 'from': {'id': peer, 'is_bot': False},
-        'text': text, 'has_protected_content': protected,
-    }}
+    data = {'business_connection_id': connection_id, 'message_id': message_id, 'date': 1760000000,
+            'chat': {'id': chat_id, 'type': 'private', 'first_name': 'Peer'},
+            'from': {'id': chat_id, 'is_bot': False, 'first_name': 'Sender', 'username': username},
+            **fields}
+    if text is not None:
+        data['text'] = text
+    if edited:
+        data['edit_date'] = 1760000100
+    return {'update_id': update_id, kind: data}
 
 
-def deleted(update_id, *ids):
-    return {'update_id': update_id, 'deleted_business_messages': {
-        'business_connection_id': 'connection', 'chat': {'id': PEER, 'type': 'private'}, 'message_ids': list(ids),
-    }}
+def deleted(update_id, *message_ids, chat_id=PEER, connection_id='test-connection'):
+    return {'update_id': update_id, 'deleted_business_messages': {'business_connection_id': connection_id,
+            'chat': {'id': chat_id, 'type': 'private'}, 'message_ids': list(message_ids)}}
 
 
-class BotTest(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.sent = []
-        self.methods = []
-        self.responses = []
-        self.app = create_app('mock-token', OWNER, 'https://example.test', SECRET,
-                              transport=httpx.MockTransport(self.telegram))
-        await self.enterAsyncContext(self.app.router.lifespan_context(self.app))
+def plain(text):
+    return html.unescape(re.sub(r'<[^>]*>', '', text))
+
+
+class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    async def start_app(self, chat_ids='', *, polling=False, owner_id=OWNER):
+        self.requests = []
+        self.connections = {'test-connection': connection(owner=owner_id)}
+        self.send_errors = []
+        self.poll_advanced = asyncio.Event()
+        app = create_app('mock-token', owner_id, '' if polling else 'https://example.test', SECRET,
+                         chat_ids=parse_chat_ids(chat_ids), excluded_chat_ids={EXCLUDED},
+                         transport=httpx.MockTransport(self.telegram))
+        await self.enterAsyncContext(app.router.lifespan_context(app))
         self.client = await self.enterAsyncContext(httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url='https://example.test',
-        ))
-        self.headers = {'X-Telegram-Bot-Api-Secret-Token': sha256(SECRET.encode()).hexdigest()}
+            transport=httpx.ASGITransport(app=app), base_url='https://example.test'))
 
-    def telegram(self, request):
+    async def telegram(self, request):
+        self.assertEqual(request.url.host, 'api.telegram.org')
         method = request.url.path.rsplit('/', 1)[-1]
+        if method == 'sendPhoto':
+            self.requests.append((method, request.content))
+            return httpx.Response(200, json={'ok': True, 'result': True})
+
         params = json.loads(request.content)
-        self.methods.append(method)
+        self.requests.append((method, params))
         result = True
         if method == 'getMe':
-            result = {'username': 'Mock_Test_Bot'}
-        elif method == 'setWebhook':
-            self.assertEqual(params['max_connections'], 1)
-            self.assertIn('deleted_business_messages', params['allowed_updates'])
-        elif method == 'sendMessage':
-            code = self.responses.pop(0) if self.responses else 200
-            if code != 200:
+            result = {'username': 'Example_Test_Bot'}
+        elif method == 'getBusinessConnection':
+            result = self.connections[params['business_connection_id']]
+        elif method == 'getWebhookInfo':
+            result = {'url': ''}
+        elif method == 'getUpdates':
+            if params['offset'] == 0:
+                result = [message(1), deleted(2, 501)]
+            else:
+                self.poll_advanced.set()
+                await asyncio.Future()
+        elif method == 'sendMessage' and self.send_errors:
+            code = self.send_errors.pop(0)
+            if code:
                 return httpx.Response(code, json={'ok': False, 'error_code': code})
-            self.sent.append(params)
+        else:
+            self.assertIn(method, ('setWebhook', 'sendMessage', 'answerCallbackQuery'))
         return httpx.Response(200, json={'ok': True, 'result': result})
 
-    async def update(self, update, status=200):
-        response = await self.client.post('/telegram/webhook', headers=self.headers, json=update)
-        self.assertEqual(response.status_code, status)
+    async def webhook(self, update, *, authenticated=True, status=200):
+        headers = {'x-telegram-bot-api-secret-token': sha256(SECRET.encode()).hexdigest()} if authenticated else {}
+        response = await self.client.post('/telegram/webhook', json=update, headers=headers)
+        self.assertEqual(response.status_code, status if authenticated else 403)
 
-    async def direct(self, update_id, peer, text):
-        await self.update({'update_id': update_id, 'message': {
-            'chat': {'type': 'private', 'id': peer}, 'from': {'id': peer}, 'text': text,
-        }})
+    async def direct(self, number, command, peer=OWNER):
+        await self.webhook({'update_id': number, 'message': {
+            'text': command, 'from': {'id': peer}, 'chat': {'id': peer, 'type': 'private'}}})
 
-    async def consent(self, update_id, peer=PEER):
-        await self.update({'update_id': update_id, 'callback_query': {
-            'id': 'callback', 'data': 'consent', 'from': {'id': peer},
-            'message': {'chat': {'type': 'private', 'id': peer}},
-        }})
+    def posts(self):
+        return [params for method, params in self.requests if method == 'sendMessage']
 
-    async def test_rejects_unsigned_webhook_and_guides_owner(self):
-        response = await self.client.post('/telegram/webhook', json=business(1))
-        self.assertEqual(response.status_code, 403)
-        await self.direct(2, OWNER, '/старт')
-        self.assertIn('https://t.me/Mock_Test_Bot?start=consent', self.sent[0]['text'])
-        await self.direct(3, PEER, '/start consent')
-        self.assertEqual(self.sent[1]['reply_markup']['inline_keyboard'][0][0]['callback_data'], 'consent')
+    async def test_new_text_is_silent_and_edit_alert_quotes_old_and_new_text(self):
+        await self.start_app(str(PEER))
+        self.assertTrue(EVENTS <= set(self.requests[1][1]['allowed_updates']))
+        await self.webhook(message(1))
+        self.assertEqual(self.posts(), [])
+        await self.webhook(message(2, edited=True, text='Правка <b> & слово'))
+        await self.webhook(deleted(3, 501, 123))
+        await self.webhook(deleted(3, 501, 123))
+        posts = self.posts()
+        self.assertEqual([plain(p['text']) for p in posts], [
+            '@sender_one изменил сообщение:\nOld:\nПервый <текст> & слово\nNew:\nПравка <b> & слово',
+            '@sender_one удалил сообщение:\nПравка <b> & слово',
+        ])
+        self.assertEqual(posts[0]['text'].count('<blockquote>'), 2)
+        self.assertIn('&lt;b&gt; &amp;', posts[0]['text'])
+        for post in posts:
+            self.assertEqual(post['chat_id'], OWNER)
+            self.assertFalse(post.get('protect_content', False))
+            self.assertNotIn('business_connection_id', post)
 
-    async def test_ordinary_edits_and_deletions_are_delivered_once(self):
-        await self.update(connection(1))
-        await self.update(business(2, edited=True))
-        self.assertEqual(self.sent, [])
-        await self.consent(3)
-        await self.update(business(4))
-        self.assertEqual(self.sent, [])
-        await self.update(business(5, 'Новая версия', edited=True))
-        await self.update(deleted(6, 42))
-        await self.update(deleted(6, 42))
-        self.assertEqual(len(self.sent), 2)
-        self.assertIn('&lt;текста&gt;', self.sent[0]['text'])
-        self.assertIn('Стало\n<blockquote>Новая версия', self.sent[0]['text'])
-        self.assertIn('Сообщение удалено', self.sent[1]['text'])
-        self.assertTrue(all(message['chat_id'] == OWNER and message['protect_content'] for message in self.sent))
+    async def test_edits_with_no_text_change_are_silent_and_no_username_is_invented(self):
+        await self.start_app(str(PEER))
+        await self.webhook(message(1, username=None, text='Привет'))
+        await self.webhook(message(2, edited=True, username=None, text='Привет'))
+        await self.webhook(deleted(3, 501))
+        self.assertEqual([plain(p['text']) for p in self.posts()], ['Сообщение удалено:\nПривет'])
 
-    async def test_ignores_protected_and_privileged_content(self):
-        await self.update(connection(1))
-        await self.consent(2)
-        await self.update(business(3))
-        await self.update(business(4, edited=True, protected=True))
-        await self.update(deleted(5, 42))
-        await self.update(connection(6, rights={'can_reply': True}))
-        await self.update(business(7, edited=True))
-        self.assertEqual(self.sent, [])
-        self.assertEqual(self.methods, ['getMe', 'setWebhook', 'answerCallbackQuery'])
+    async def test_edit_without_cached_original_shows_only_the_received_version(self):
+        await self.start_app(str(PEER))
+        await self.webhook(message(1, edited=True, text='Первая полученная версия'))
+        self.assertEqual(plain(self.posts()[0]['text']),
+                         '@sender_one изменил сообщение:\nNew:\nПервая полученная версия')
 
-    async def test_disconnect_revocation_and_expiry_clear_cached_text(self):
-        await self.update(connection(1))
-        await self.consent(2)
-        await self.update(business(3))
-        await self.direct(4, PEER, '/stop')
-        await self.consent(5)
-        await self.update(deleted(6, 42))
-        await self.update(business(7))
-        await self.update(connection(8, enabled=False))
-        await self.update(connection(9))
-        await self.update(deleted(10, 42))
-        await self.update(business(11))
-        bot = self.app.state.bot
-        bot.expire(next(iter(bot.messages.values())).received_at + RETENTION)
-        await self.update(deleted(12, 42))
-        self.assertEqual(len(self.sent), 1)
-        self.assertEqual(self.sent[0]['chat_id'], PEER)
-        self.assertFalse(bot.messages)
+    async def test_only_other_authors_trigger_ordinary_edit_and_deletion_alerts(self):
+        for owner_id in (OWNER, OTHER):
+            with self.subTest(owner_id=owner_id):
+                await self.start_app(str(PEER), owner_id=owner_id)
+                owner = {'id': owner_id, 'is_bot': False, 'first_name': 'Owner', 'username': 'owner_test'}
+                await self.webhook(message(1, text='Исходный текст владельца', **{'from': owner}))
+                await self.webhook(message(2, edited=True, text='Правка владельца', **{'from': owner}))
+                self.assertEqual(self.posts(), [])
 
-    async def test_retry_resumes_after_successful_parts(self):
-        await self.update(connection(1))
-        await self.consent(2)
-        await self.update(business(3, message_id=41, text='a'))
-        await self.update(business(4, message_id=42, text='b'))
-        self.responses = [200, 429]
-        await self.update(deleted(5, 41, 42), status=503)
-        await self.update(deleted(5, 41, 42))
-        self.assertEqual(len(self.sent), 2)
-        self.assertIn('<blockquote>a</blockquote>', self.sent[0]['text'])
-        self.assertIn('<blockquote>b</blockquote>', self.sent[1]['text'])
+                await self.webhook(message(3, message_id=502, text='Текст собеседника'))
+                await self.webhook(message(4, message_id=502, edited=True, text='Правка собеседника'))
+                await self.webhook(deleted(5, 501, 502))
+                self.assertEqual([(post['chat_id'], plain(post['text'])) for post in self.posts()], [
+                    (owner_id, '@sender_one изменил сообщение:\nOld:\nТекст собеседника\nNew:\nПравка собеседника'),
+                    (owner_id, '@sender_one удалил сообщение:\nПравка собеседника'),
+                ])
+
+    async def test_unauthenticated_unselected_excluded_and_foreign_messages_cannot_be_recovered(self):
+        await self.start_app(f'{PEER}, {EXCLUDED}')
+        await self.webhook(message(1), authenticated=False)
+        await self.webhook(message(2, chat_id=EXCLUDED))
+        await self.webhook(message(3, chat_id=OTHER))
+        self.connections['test-connection'] = connection(owner=OTHER)
+        await self.webhook(message(4))
+        await self.webhook(deleted(5, 501))
+        self.assertFalse(self.posts())
+        self.assertEqual([method for method, _ in self.requests], ['getMe', 'setWebhook', 'getBusinessConnection'])
+
+    async def test_revocation_purges_cached_text_and_blocks_privileged_connection(self):
+        await self.start_app(str(PEER))
+        await self.webhook({'update_id': 1, 'business_connection': connection()})
+        await self.webhook(message(2))
+        await self.webhook({'update_id': 3, 'business_connection': connection(enabled=False)})
+        await self.webhook({'update_id': 1, 'business_connection': connection()})
+        await self.webhook(deleted(4, 501))
+        await self.webhook({'update_id': 5, 'business_connection': connection('privileged', rights={
+            'can_transfer_stars': True})})
+        await self.webhook(message(6, edited=True, connection_id='privileged'))
+        await self.webhook({'update_id': 7, 'business_connection': connection('reconnected')})
+        await self.webhook(deleted(8, 501, connection_id='reconnected'))
+        self.assertFalse(self.posts())
+
+    async def test_local_polling_keeps_new_messages_silent_and_reports_deletion(self):
+        await self.start_app(str(PEER), polling=True)
+        await asyncio.wait_for(self.poll_advanced.wait(), timeout=2)
+        polls = [params for method, params in self.requests if method == 'getUpdates']
+        self.assertTrue(EVENTS <= set(polls[0]['allowed_updates']))
+        self.assertEqual(polls[1]['offset'], 3)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertIn('@sender_one удалил сообщение:', self.posts()[0]['text'])
+
+    async def test_all_mode_keeps_messages_with_the_same_id_in_separate_chats(self):
+        await self.start_app('all')
+        await self.webhook(message(1, text='Первый чат'))
+        await self.webhook(message(2, chat_id=OTHER, text='Второй чат', username='sender_two'))
+        await self.webhook(message(3, chat_id=EXCLUDED))
+        await self.webhook(deleted(4, 501, chat_id=OTHER))
+        await self.webhook(deleted(5, 501))
+        await self.webhook(deleted(6, 501, chat_id=EXCLUDED))
+        self.assertEqual([plain(p['text']) for p in self.posts()], [
+            '@sender_two удалил сообщение:\nВторой чат', '@sender_one удалил сообщение:\nПервый чат',
+        ])
+
+    async def test_partial_batch_retry_delivers_remaining_text_once(self):
+        await self.start_app(str(PEER))
+        await self.webhook(message(1, message_id=501, text='Один'))
+        await self.webhook(message(2, message_id=502, text='Два'))
+        event = deleted(3, 501, 502)
+        self.send_errors.extend([0, 429])
+        with self.assertLogs('open_spy_bot.__main__', level='WARNING'):
+            await self.webhook(event, status=503)
+        await asyncio.gather(self.webhook(event), self.webhook(event))
+        self.assertEqual([plain(p['text']) for p in self.posts()], [
+            '@sender_one удалил сообщение:\nОдин', '@sender_one удалил сообщение:\nДва',
+            '@sender_one удалил сообщение:\nДва',
+        ])
+
+    async def test_long_text_is_delivered_in_full_within_telegram_message_limit(self):
+        await self.start_app(str(PEER))
+        text = '🌍' * 4096
+        await self.webhook(message(1, text=text))
+        await self.webhook(deleted(2, 501))
+        self.assertGreater(len(self.posts()), 1)
+        payloads = [plain(p['text']) for p in self.posts()]
+        self.assertTrue(all(len(p.encode('utf-16-le')) // 2 <= 4096 for p in payloads))
+        self.assertEqual(''.join(p.split('\n', 1)[1] for p in payloads), text)
+
+    async def test_long_edits_preserve_both_versions_within_telegram_message_limit(self):
+        await self.start_app(str(PEER))
+        old, new = '🌍' * 2600, '<новый>' * 500
+        await self.webhook(message(1, text=old))
+        await self.webhook(message(2, edited=True, text=new))
+        payloads = [plain(p['text']) for p in self.posts()]
+        self.assertTrue(all(len(p.encode('utf-16-le')) // 2 <= 4096 for p in payloads))
+        parts = [p.split('\n', 2)[1:] for p in payloads]
+        self.assertEqual(''.join(body for label, body in parts if label == 'Old:'), old)
+        self.assertEqual(''.join(body for label, body in parts if label == 'New:'), new)
+
+    async def test_old_text_cannot_be_recovered_after_cache_expiry(self):
+        await self.start_app(str(PEER))
+        with patch('open_spy_bot.spy_bot.monotonic', return_value=100):
+            await self.webhook(message(1))
+        with patch('open_spy_bot.spy_bot.monotonic', return_value=100 + 86400):
+            await self.webhook(deleted(2, 501))
+        self.assertFalse(self.posts())
+
+    async def test_welcome_uses_updated_image_without_an_invitation(self):
+        await self.start_app()
+        self.assertTrue(EVENTS.isdisjoint(self.requests[1][1]['allowed_updates']))
+        await self.direct(1, '/start', PEER)
+        await self.direct(2, '/stop')
+        await self.direct(3, '/старт')
+        self.assertEqual([name for name, _ in self.requests], ['getMe', 'setWebhook', 'sendPhoto'])
+        payload = self.requests[-1][1]
+        self.assertIn(b'filename="welcome.png"', payload)
+        self.assertIn(b'@Example_Test_Bot', payload)
+        self.assertNotIn(b'start=consent', payload)
+        await self.direct(4, '/demo')
+        self.assertIn('Демонстрация работы бота', self.posts()[0]['text'])
+
+    async def test_protected_messages_are_ignored(self):
+        await self.start_app(str(PEER))
+        await self.webhook(message(1))
+        await self.webhook(message(2, edited=True, has_protected_content=True))
+        await self.webhook(deleted(3, 501))
+        await self.webhook(message(4, edited=True, reply_to_message={'has_protected_content': True}))
+        self.assertFalse(self.posts())

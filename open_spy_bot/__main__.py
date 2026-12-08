@@ -14,7 +14,8 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from .bot import UPDATES, Bot, positive_id
+from .bot import Bot
+from .spy_bot import positive_id
 from .telegram import Telegram, TelegramError
 
 log = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ async def poll(bot):
     offset = 0
     while True:
         try:
-            updates = await bot.telegram.call('getUpdates', offset=offset, timeout=25, allowed_updates=UPDATES)
+            updates = await bot.telegram.call('getUpdates', offset=offset, timeout=25, allowed_updates=bot.allowed_updates)
             for update in updates:
                 await bot.update(update)
                 offset = update['update_id'] + 1
@@ -36,7 +37,8 @@ async def poll(bot):
             await asyncio.sleep(5)
 
 
-def create_app(token, owner_id, public_url='', secret='', *, transport=None):
+def create_app(token, owner_id, public_url='', secret='', *,
+               chat_ids=frozenset(), excluded_chat_ids=frozenset(), transport=None):
     if not token or not positive_id(owner_id):
         raise ValueError('Set BOT_TOKEN and a positive OWNER_TELEGRAM_ID')
     if public_url:
@@ -52,25 +54,23 @@ def create_app(token, owner_id, public_url='', secret='', *, transport=None):
         async with httpx.AsyncClient(timeout=35, transport=transport, trust_env=False) as http:
             telegram = Telegram(token, http)
             identity = await telegram.call('getMe')
-            bot = Bot(owner_id, identity['username'], telegram)
+            bot = Bot(owner_id, identity['username'], telegram, chat_ids, excluded_chat_ids)
             app.state.bot = bot
             if public_url:
+                delivery = {'max_connections': 1} if bot.spy else {}
                 await telegram.call('setWebhook', url=f'{public_url}/telegram/webhook',
-                                    secret_token=webhook_key, allowed_updates=UPDATES, max_connections=1)
+                                    secret_token=webhook_key, allowed_updates=bot.allowed_updates, **delivery)
             elif (await telegram.call('getWebhookInfo')).get('url'):
                 raise ValueError('A Telegram webhook is active. Remove it before switching to long polling.')
             log.info('Bot ready: @%s (%s)', bot.username, 'webhook' if public_url else 'polling')
-            tasks = [asyncio.create_task(bot.expire_periodically())]
-            if not public_url:
-                tasks.append(asyncio.create_task(poll(bot)))
+            polling = asyncio.create_task(poll(bot)) if not public_url else None
             try:
                 yield
             finally:
-                for task in tasks:
-                    task.cancel()
-                for task in tasks:
+                if polling:
+                    polling.cancel()
                     with suppress(asyncio.CancelledError):
-                        await task
+                        await polling
 
     async def health(_):
         return PlainTextResponse('ok\n')
@@ -87,6 +87,10 @@ def create_app(token, owner_id, public_url='', secret='', *, transport=None):
             return PlainTextResponse('Bad request', status_code=400)
         try:
             await request.app.state.bot.update(update)
+        except TelegramError as exc:
+            log.warning('%s', exc)
+            if exc.retryable:
+                return PlainTextResponse('Retry', status_code=503)
         except Exception as exc:
             log.warning('Update will be retried (%s)', type(exc).__name__)
             return PlainTextResponse('Retry', status_code=503)
@@ -98,13 +102,29 @@ def create_app(token, owner_id, public_url='', secret='', *, transport=None):
     ])
 
 
+def parse_chat_ids(value):
+    if value.strip().casefold() == 'all':
+        return None
+    error = 'SPY_BOT_CHAT_IDS must be all or a comma-separated list of positive private chat IDs'
+    try:
+        ids = frozenset(int(peer) for peer in value.split(',') if peer.strip())
+    except ValueError:
+        raise ValueError(error) from None
+    if any(not 0 < peer < 2**52 for peer in ids):
+        raise ValueError(error)
+    return ids
+
+
 def main():
     load_dotenv()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
     logging.getLogger('httpx').setLevel(logging.WARNING)
     public_url = os.getenv('WEBHOOK_BASE_URL', '').rstrip('/')
+    excluded = frozenset(int(peer) for peer in os.getenv('TELEGRAM_EXCLUDED_CHAT_IDS', '').split(',')
+                         if peer.strip())
     app = create_app(os.getenv('BOT_TOKEN', ''), int(os.getenv('OWNER_TELEGRAM_ID', '0')),
-                     public_url, os.getenv('WEBHOOK_SECRET', ''))
+                     public_url, os.getenv('WEBHOOK_SECRET', ''),
+                     chat_ids=parse_chat_ids(os.getenv('SPY_BOT_CHAT_IDS', '')), excluded_chat_ids=excluded)
     uvicorn.run(app, host='0.0.0.0' if public_url else '127.0.0.1', port=int(os.getenv('PORT', '8000')),
                 access_log=False)
 
