@@ -91,7 +91,7 @@ def create_app(token, public_url='', secret='', *,
                 return value
             return f'<{type(value).__name__}:{len(value)}>'
 
-        return JSONResponse({'hits': request.app.state.hits, 'attempts': request.app.state.attempts,
+        return JSONResponse({'hits': request.app.state.hits, 'attempts': list(request.app.state.attempts),
                              'updates': [{'at': item['at'], 'update': shape(item['update'])}
                                          for item in reversed(request.app.state.recent)]})
 
