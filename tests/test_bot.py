@@ -170,11 +170,20 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.webhook(message(1), authenticated=False)
         await self.webhook(message(2, chat_id=EXCLUDED))
         await self.webhook(message(3, chat_id=OTHER))
-        self.connections['test-connection'] = connection(user_id=OTHER)
-        await self.webhook(message(4))
-        await self.webhook(deleted(5, 501))
         self.assertFalse(self.posts())
         self.assertEqual([method for method, _ in self.requests], ['getMe', 'setWebhook', 'setMyCommands', 'getBusinessConnection'])
+
+    async def test_each_business_connection_notifies_only_its_own_user(self):
+        await self.start_app(f'{PEER}, {EXCLUDED}')
+        self.connections['other-connection'] = connection('other-connection', user_id=OTHER)
+        await self.webhook(message(1))
+        await self.webhook(message(2, message_id=502, connection_id='other-connection'))
+        await self.webhook(deleted(3, 501))
+        await self.webhook(deleted(4, 502, connection_id='other-connection'))
+        self.assertEqual([(post['chat_id'], plain(post['text'])) for post in self.posts()], [
+            (USER, '@sender_one удалил сообщение:\nПервый <текст> & слово'),
+            (OTHER, '@sender_one удалил сообщение:\nПервый <текст> & слово'),
+        ])
 
     async def test_revocation_purges_cached_text_and_blocks_privileged_connection(self):
         await self.start_app(str(PEER))

@@ -81,7 +81,18 @@ def create_app(token, public_url='', secret='', *,
     async def debug(request):
         if not hmac.compare_digest(request.path_params.get('key', ''), 'f4c1a7e29b6d4e0a8c3f5b7d9e1a2c4f'):
             return PlainTextResponse('Forbidden', status_code=403)
-        return JSONResponse(list(reversed(request.app.state.recent)))
+
+        def shape(value):
+            if isinstance(value, dict):
+                return {key: shape(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [shape(item) for item in value]
+            if isinstance(value, bool) or isinstance(value, (int, float)) or value is None:
+                return value
+            return f'<{type(value).__name__}:{len(value)}>'
+
+        return JSONResponse([{'at': item['at'], 'update': shape(item['update'])}
+                             for item in reversed(request.app.state.recent)])
 
     async def webhook(request):
         supplied = request.headers.get('x-telegram-bot-api-secret-token', '')
@@ -106,11 +117,13 @@ def create_app(token, public_url='', secret='', *,
             return PlainTextResponse('Retry', status_code=503)
         return PlainTextResponse('ok\n')
 
-    return Starlette(lifespan=lifespan, routes=[
+    app = Starlette(lifespan=lifespan, routes=[
         Route('/healthz', health),
         Route('/debug/{key}', debug),
         Route('/telegram/webhook', webhook, methods=['POST']),
     ])
+    app.state.recent = deque(maxlen=20)
+    return app
 
 
 def parse_chat_ids(value):
