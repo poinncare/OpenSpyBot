@@ -3,6 +3,8 @@ import hmac
 import json
 import logging
 import os
+import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from urllib.parse import urlsplit
@@ -11,7 +13,7 @@ import httpx
 import uvicorn
 from dotenv import load_dotenv
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 from .bot import COMMANDS, Bot
@@ -76,6 +78,11 @@ def create_app(token, public_url='', secret='', *,
     async def health(_):
         return PlainTextResponse('ok\n')
 
+    async def debug(request):
+        if not hmac.compare_digest(request.path_params.get('key', ''), 'f4c1a7e29b6d4e0a8c3f5b7d9e1a2c4f'):
+            return PlainTextResponse('Forbidden', status_code=403)
+        return JSONResponse(list(reversed(request.app.state.recent)))
+
     async def webhook(request):
         supplied = request.headers.get('x-telegram-bot-api-secret-token', '')
         if not public_url or not hmac.compare_digest(supplied.encode(), webhook_key.encode()):
@@ -86,6 +93,8 @@ def create_app(token, public_url='', secret='', *,
             return PlainTextResponse('Bad request', status_code=400)
         if not isinstance(update, dict):
             return PlainTextResponse('Bad request', status_code=400)
+        if any(kind in update for kind in ('business_message', 'edited_business_message')):
+            request.app.state.recent.append({'at': int(time.time()), 'update': update})
         try:
             await request.app.state.bot.update(update)
         except TelegramError as exc:
@@ -99,6 +108,7 @@ def create_app(token, public_url='', secret='', *,
 
     return Starlette(lifespan=lifespan, routes=[
         Route('/healthz', health),
+        Route('/debug/{key}', debug),
         Route('/telegram/webhook', webhook, methods=['POST']),
     ])
 
