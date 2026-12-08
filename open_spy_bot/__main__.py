@@ -91,8 +91,9 @@ def create_app(token, public_url='', secret='', *,
                 return value
             return f'<{type(value).__name__}:{len(value)}>'
 
-        return JSONResponse([{'at': item['at'], 'update': shape(item['update'])}
-                             for item in reversed(request.app.state.recent)])
+        return JSONResponse({'hits': request.app.state.hits,
+                             'updates': [{'at': item['at'], 'update': shape(item['update'])}
+                                         for item in reversed(request.app.state.recent)]})
 
     async def webhook(request):
         supplied = request.headers.get('x-telegram-bot-api-secret-token', '')
@@ -104,8 +105,8 @@ def create_app(token, public_url='', secret='', *,
             return PlainTextResponse('Bad request', status_code=400)
         if not isinstance(update, dict):
             return PlainTextResponse('Bad request', status_code=400)
-        if any(kind in update for kind in ('business_message', 'edited_business_message')):
-            request.app.state.recent.append({'at': int(time.time()), 'update': update})
+        request.app.state.hits += 1
+        request.app.state.recent.append({'at': int(time.time()), 'update': update})
         try:
             await request.app.state.bot.update(update)
         except TelegramError as exc:
@@ -123,6 +124,7 @@ def create_app(token, public_url='', secret='', *,
         Route('/telegram/webhook', webhook, methods=['POST']),
     ])
     app.state.recent = deque(maxlen=20)
+    app.state.hits = 0
     return app
 
 
