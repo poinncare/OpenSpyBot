@@ -287,7 +287,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         for number in range(1, len(filenames) + 1):
             self.assertIn(f'attach://video{number}'.encode(), payload)
         self.assertIn('<b>Демонстрация работы бота</b>'.encode(), payload)
-        self.assertIn('<b>Видео 1:</b> Подключение бота'.encode(), payload)
+        self.assertIn('<b>Видео 1:</b> Скачивание медиа с таймером'.encode(), payload)
         self.assertIn('<b>Видео 2:</b> Уведомление об изменении сообщения собеседником'.encode(), payload)
         self.assertIn('<b>Видео 3:</b> Уведомление об удалении сообщения собеседником'.encode(), payload)
         self.assertIn('<i>Бот работает даже когда вы оффлайн!</i>'.encode(), payload)
