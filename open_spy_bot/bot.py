@@ -1,4 +1,5 @@
 import logging
+from html import escape
 from pathlib import Path
 
 from .spy_bot import BUSINESS_UPDATES, SpyBot
@@ -15,21 +16,21 @@ DEMO_FILES = (
     'demo-3-deleted-message.mp4',
 )
 WELCOME_TEXT = (
-    'Добро пожаловать!\n'
+    '<b>Добро пожаловать!</b>\n'
     '🕵️\u200d♂️ Этот бот создан, чтобы помогать вам в переписке.\n\n'
-    'Возможности бота:\n'
+    '<b>Возможности бота:</b>\n'
     '• Моментально пришлёт уведомление, если ваш собеседник изменит или удалит сообщение 🔔\n\n'
-    '❓ Подключить бот:\n'
-    '1. Нажмите кнопку "🔌 Подключить"\n'
-    '2. Выберите "Автоматизация чатов" и напишите в поле для ввода: @{username}\n\n'
-    'Чтобы снова открыть это сообщение, отправьте /старт.'
+    '❓ <b>Подключить бот:</b>\n'
+    '1. Нажмите кнопку "<b>🔌 Подключить</b>"\n'
+    '2. Выберите "<b>Автоматизация чатов</b>" и напишите в поле для ввода: <b>@{username}</b>\n\n'
+    'Чтобы снова открыть это сообщение, отправьте <code>/старт</code>.'
 )
 DEMO_TEXT = (
-    'Демонстрация работы бота\n\n'
-    'Видео 1: Подключение бота\n'
-    'Видео 2: Уведомление об изменении сообщения собеседником\n'
-    'Видео 3: Уведомление об удалении сообщения собеседником\n\n'
-    'Бот работает даже когда вы оффлайн!'
+    '<b>Демонстрация работы бота</b>\n\n'
+    '<b>Видео 1:</b> Подключение бота\n'
+    '<b>Видео 2:</b> Уведомление об изменении сообщения собеседником\n'
+    '<b>Видео 3:</b> Уведомление об удалении сообщения собеседником\n\n'
+    '<i>Бот работает даже когда вы оффлайн!</i>'
 )
 WELCOME_BUTTONS = {'inline_keyboard': [
     [{'text': 'Подключить', 'url': 'tg://settings/edit'}],
@@ -52,8 +53,8 @@ class Bot:
 
     async def display_welcome(self):
         await self.telegram.call(
-            'sendPhoto', chat_id=self.owner, caption=WELCOME_TEXT.format(username=self.username),
-            reply_markup=WELCOME_BUTTONS,
+            'sendPhoto', chat_id=self.owner, caption=WELCOME_TEXT.format(username=escape(self.username)),
+            parse_mode='HTML', reply_markup=WELCOME_BUTTONS,
             files={'photo': (WELCOME_IMAGE.name, WELCOME_IMAGE.read_bytes(), 'image/png')},
         )
 
@@ -64,7 +65,7 @@ class Bot:
             attachment = f'video{number}'
             files[attachment] = (name, (ASSETS / name).read_bytes(), 'video/mp4')
             media.append({'type': 'video', 'media': f'attach://{attachment}'})
-        media[0]['caption'] = DEMO_TEXT
+        media[0].update(caption=DEMO_TEXT, parse_mode='HTML')
         await self.telegram.call('sendMediaGroup', chat_id=self.owner, files=files, media=media)
 
     async def update(self, update):

@@ -43,7 +43,7 @@ class Change:
 
     def notifications(self):
         edited = self.kind == 'edited'
-        heading = self.heading()
+        heading = f'<b>{self.heading()}</b>'
         text = self.content.text
         if not edited:
             for quote in quote_parts(text):
@@ -52,13 +52,13 @@ class Change:
 
         old = self.previous_text
         if old is not None and len((old + text).encode('utf-16-le')) // 2 <= _QUOTE_LIMIT:
-            yield f'{heading}\nOld:\n{blockquote(old)}\nNew:\n{blockquote(text)}'
+            yield f'{heading}\n<b>Old:</b>\n{blockquote(old)}\n<b>New:</b>\n{blockquote(text)}'
             return
         if old is not None:
             for quote in quote_parts(old):
-                yield f'{heading}\nOld:\n{quote}'
+                yield f'{heading}\n<b>Old:</b>\n{quote}'
         for quote in quote_parts(text):
-            yield f'{heading}\nNew:\n{quote}'
+            yield f'{heading}\n<b>New:</b>\n{quote}'
 
 
 def blockquote(text):

@@ -118,6 +118,10 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             '@sender_one удалил сообщение:\nПравка <b> & слово',
         ])
         self.assertEqual(posts[0]['text'].count('<blockquote>'), 2)
+        self.assertTrue(posts[0]['text'].startswith('<b>@sender_one изменил сообщение:</b>'))
+        self.assertIn('<b>Old:</b>', posts[0]['text'])
+        self.assertIn('<b>New:</b>', posts[0]['text'])
+        self.assertTrue(posts[1]['text'].startswith('<b>@sender_one удалил сообщение:</b>'))
         self.assertIn('&lt;b&gt; &amp;', posts[0]['text'])
         for post in posts:
             self.assertEqual(post['chat_id'], OWNER)
@@ -253,8 +257,10 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         payload = self.requests[-1][1]
         self.assertIn(b'filename="welcome.png"', payload)
         self.assertIn(b'@Example_Test_Bot', payload)
-        self.assertIn('Возможности бота:'.encode(), payload)
-        self.assertIn('2. Выберите "Автоматизация чатов"'.encode(), payload)
+        self.assertIn('<b>Возможности бота:</b>'.encode(), payload)
+        self.assertIn('<code>/старт</code>'.encode(), payload)
+        self.assertIn(b'name="parse_mode"\r\n\r\nHTML', payload)
+        self.assertIn('2. Выберите "<b>Автоматизация чатов</b>"'.encode(), payload)
         self.assertNotIn(b'start=consent', payload)
 
     async def test_only_start_is_suggested_and_demo_button_sends_video_album(self):
@@ -280,11 +286,12 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(offsets, sorted(offsets))
         for number in range(1, len(filenames) + 1):
             self.assertIn(f'attach://video{number}'.encode(), payload)
-        self.assertIn('Демонстрация работы бота'.encode(), payload)
-        self.assertIn('Видео 1: Подключение бота'.encode(), payload)
-        self.assertIn('Видео 2: Уведомление об изменении сообщения собеседником'.encode(), payload)
-        self.assertIn('Видео 3: Уведомление об удалении сообщения собеседником'.encode(), payload)
-        self.assertIn('Бот работает даже когда вы оффлайн!'.encode(), payload)
+        self.assertIn('<b>Демонстрация работы бота</b>'.encode(), payload)
+        self.assertIn('<b>Видео 1:</b> Подключение бота'.encode(), payload)
+        self.assertIn('<b>Видео 2:</b> Уведомление об изменении сообщения собеседником'.encode(), payload)
+        self.assertIn('<b>Видео 3:</b> Уведомление об удалении сообщения собеседником'.encode(), payload)
+        self.assertIn('<i>Бот работает даже когда вы оффлайн!</i>'.encode(), payload)
+        self.assertIn(b'"parse_mode": "HTML"', payload)
 
     async def test_protected_messages_are_ignored(self):
         await self.start_app(str(PEER))
