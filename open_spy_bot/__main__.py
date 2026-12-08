@@ -3,8 +3,6 @@ import hmac
 import json
 import logging
 import os
-import time
-from collections import deque
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from urllib.parse import urlsplit
@@ -13,7 +11,7 @@ import httpx
 import uvicorn
 from dotenv import load_dotenv
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
 from .bot import COMMANDS, Bot
@@ -78,30 +76,9 @@ def create_app(token, public_url='', secret='', *,
     async def health(_):
         return PlainTextResponse('ok\n')
 
-    async def debug(request):
-        if not hmac.compare_digest(request.path_params.get('key', ''), 'f4c1a7e29b6d4e0a8c3f5b7d9e1a2c4f'):
-            return PlainTextResponse('Forbidden', status_code=403)
-
-        def shape(value):
-            if isinstance(value, dict):
-                return {key: shape(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [shape(item) for item in value]
-            if isinstance(value, bool) or isinstance(value, (int, float)) or value is None:
-                return value
-            return f'<{type(value).__name__}:{len(value)}>'
-
-        return JSONResponse({'hits': request.app.state.hits, 'attempts': list(request.app.state.attempts),
-                             'updates': [{'at': item['at'], 'update': shape(item['update'])}
-                                         for item in reversed(request.app.state.recent)]})
-
     async def webhook(request):
         supplied = request.headers.get('x-telegram-bot-api-secret-token', '')
-        authenticated = bool(public_url) and hmac.compare_digest(supplied.encode(), webhook_key.encode())
-        request.app.state.hits += 1
-        request.app.state.attempts.append({'at': int(time.time()), 'header': bool(supplied),
-                                           'authenticated': authenticated})
-        if not authenticated:
+        if not public_url or not hmac.compare_digest(supplied.encode(), webhook_key.encode()):
             return PlainTextResponse('Forbidden', status_code=403)
         try:
             update = await request.json()
@@ -109,7 +86,6 @@ def create_app(token, public_url='', secret='', *,
             return PlainTextResponse('Bad request', status_code=400)
         if not isinstance(update, dict):
             return PlainTextResponse('Bad request', status_code=400)
-        request.app.state.recent.append({'at': int(time.time()), 'update': update})
         try:
             await request.app.state.bot.update(update)
         except TelegramError as exc:
@@ -121,15 +97,10 @@ def create_app(token, public_url='', secret='', *,
             return PlainTextResponse('Retry', status_code=503)
         return PlainTextResponse('ok\n')
 
-    app = Starlette(lifespan=lifespan, routes=[
+    return Starlette(lifespan=lifespan, routes=[
         Route('/healthz', health),
-        Route('/debug/{key}', debug),
         Route('/telegram/webhook', webhook, methods=['POST']),
     ])
-    app.state.recent = deque(maxlen=20)
-    app.state.hits = 0
-    app.state.attempts = deque(maxlen=10)
-    return app
 
 
 def parse_chat_ids(value):

@@ -266,9 +266,9 @@ class SpyBot:
         reply_media = message_media(reply) if protected_reply else None
         sent_by_user = sender.get('id') == self.user_id
 
-        # Timed/view-once media is marked as protected content by Telegram and may also carry
-        # a media spoiler. Such messages are forwarded immediately with a few download retries.
-        temporary = data.get('has_protected_content') is True or data.get('has_media_spoiler') is True
+        # Timed/view-once messages are marked as protected content by Telegram and are
+        # forwarded immediately, with a few download retries for their media.
+        temporary = data.get('has_protected_content') is True
 
         # Temporary messages are forwarded immediately. The media of such a message can also
         # be saved from a reply that quotes it, in case Telegram withholds it from the update.
