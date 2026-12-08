@@ -271,13 +271,19 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[-2][0], 'answerCallbackQuery')
         method, payload = self.requests[-1]
         self.assertEqual(method, 'sendMediaGroup')
-        for name in (b'demo-2-edited-message.mp4', b'demo-3-deleted-message.mp4'):
-            self.assertIn(b'filename="' + name + b'"', payload)
-        self.assertIn(b'attach://video1', payload)
-        self.assertIn(b'attach://video2', payload)
+        filenames = (
+            b'demo-1-setup-placeholder.mp4',
+            b'demo-2-edited-message.mp4',
+            b'demo-3-deleted-message.mp4',
+        )
+        offsets = [payload.index(b'filename="' + name + b'"') for name in filenames]
+        self.assertEqual(offsets, sorted(offsets))
+        for number in range(1, len(filenames) + 1):
+            self.assertIn(f'attach://video{number}'.encode(), payload)
         self.assertIn('Демонстрация работы бота'.encode(), payload)
-        self.assertIn('Видео 1: Уведомление об изменении сообщения собеседником'.encode(), payload)
-        self.assertIn('Видео 2: Уведомление об удалении сообщения собеседником'.encode(), payload)
+        self.assertIn('Видео 1: Подключение бота'.encode(), payload)
+        self.assertIn('Видео 2: Уведомление об изменении сообщения собеседником'.encode(), payload)
+        self.assertIn('Видео 3: Уведомление об удалении сообщения собеседником'.encode(), payload)
         self.assertIn('Бот работает даже когда вы оффлайн!'.encode(), payload)
 
     async def test_protected_messages_are_ignored(self):

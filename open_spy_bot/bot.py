@@ -9,7 +9,11 @@ UPDATES = ('message', 'callback_query')
 COMMANDS = ({'command': 'start', 'description': 'Открыть инструкцию по подключению'},)
 ASSETS = Path(__file__).with_name('static')
 WELCOME_IMAGE = ASSETS / 'welcome.png'
-DEMO_FILES = ('demo-2-edited-message.mp4', 'demo-3-deleted-message.mp4')
+DEMO_FILES = (
+    'demo-1-setup-placeholder.mp4',
+    'demo-2-edited-message.mp4',
+    'demo-3-deleted-message.mp4',
+)
 WELCOME_TEXT = (
     'Добро пожаловать!\n'
     '🕵️\u200d♂️ Этот бот создан, чтобы помогать вам в переписке.\n\n'
@@ -22,8 +26,9 @@ WELCOME_TEXT = (
 )
 DEMO_TEXT = (
     'Демонстрация работы бота\n\n'
-    'Видео 1: Уведомление об изменении сообщения собеседником\n'
-    'Видео 2: Уведомление об удалении сообщения собеседником\n\n'
+    'Видео 1: Подключение бота\n'
+    'Видео 2: Уведомление об изменении сообщения собеседником\n'
+    'Видео 3: Уведомление об удалении сообщения собеседником\n\n'
     'Бот работает даже когда вы оффлайн!'
 )
 WELCOME_BUTTONS = {'inline_keyboard': [
