@@ -1,0 +1,113 @@
+import asyncio
+import hmac
+import json
+import logging
+import os
+from contextlib import asynccontextmanager, suppress
+from hashlib import sha256
+from urllib.parse import urlsplit
+
+import httpx
+import uvicorn
+from dotenv import load_dotenv
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+
+from .bot import UPDATES, Bot, positive_id
+from .telegram import Telegram, TelegramError
+
+log = logging.getLogger(__name__)
+
+
+async def poll(bot):
+    offset = 0
+    while True:
+        try:
+            updates = await bot.telegram.call('getUpdates', offset=offset, timeout=25, allowed_updates=UPDATES)
+            for update in updates:
+                await bot.update(update)
+                offset = update['update_id'] + 1
+        except TelegramError as exc:
+            log.warning('%s', exc)
+            await asyncio.sleep(20 if exc.code == 409 else 5)
+        except Exception as exc:
+            log.error('Update failed (%s)', type(exc).__name__)
+            await asyncio.sleep(5)
+
+
+def create_app(token, owner_id, public_url='', secret='', *, transport=None):
+    if not token or not positive_id(owner_id):
+        raise ValueError('Set BOT_TOKEN and a positive OWNER_TELEGRAM_ID')
+    if public_url:
+        url = urlsplit(public_url)
+        if url.scheme != 'https' or not url.hostname or url.path or url.query or url.fragment or url.username:
+            raise ValueError('WEBHOOK_BASE_URL must be an HTTPS origin')
+        if len(secret) < 32:
+            raise ValueError('Set WEBHOOK_SECRET to a random value of at least 32 characters')
+    webhook_key = sha256(secret.encode()).hexdigest()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with httpx.AsyncClient(timeout=35, transport=transport, trust_env=False) as http:
+            telegram = Telegram(token, http)
+            identity = await telegram.call('getMe')
+            bot = Bot(owner_id, identity['username'], telegram)
+            app.state.bot = bot
+            if public_url:
+                await telegram.call('setWebhook', url=f'{public_url}/telegram/webhook',
+                                    secret_token=webhook_key, allowed_updates=UPDATES, max_connections=1)
+            elif (await telegram.call('getWebhookInfo')).get('url'):
+                raise ValueError('A Telegram webhook is active. Remove it before switching to long polling.')
+            log.info('Bot ready: @%s (%s)', bot.username, 'webhook' if public_url else 'polling')
+            tasks = [asyncio.create_task(bot.expire_periodically())]
+            if not public_url:
+                tasks.append(asyncio.create_task(poll(bot)))
+            try:
+                yield
+            finally:
+                for task in tasks:
+                    task.cancel()
+                for task in tasks:
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+    async def health(_):
+        return PlainTextResponse('ok\n')
+
+    async def webhook(request):
+        supplied = request.headers.get('x-telegram-bot-api-secret-token', '')
+        if not public_url or not hmac.compare_digest(supplied.encode(), webhook_key.encode()):
+            return PlainTextResponse('Forbidden', status_code=403)
+        try:
+            update = await request.json()
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return PlainTextResponse('Bad request', status_code=400)
+        if not isinstance(update, dict):
+            return PlainTextResponse('Bad request', status_code=400)
+        try:
+            await request.app.state.bot.update(update)
+        except Exception as exc:
+            log.warning('Update will be retried (%s)', type(exc).__name__)
+            return PlainTextResponse('Retry', status_code=503)
+        return PlainTextResponse('ok\n')
+
+    return Starlette(lifespan=lifespan, routes=[
+        Route('/healthz', health),
+        Route('/telegram/webhook', webhook, methods=['POST']),
+    ])
+
+
+def main():
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
+    logging.getLogger('httpx').setLevel(logging.WARNING)
+    public_url = os.getenv('WEBHOOK_BASE_URL', '').rstrip('/')
+    app = create_app(os.getenv('BOT_TOKEN', ''), int(os.getenv('OWNER_TELEGRAM_ID', '0')),
+                     public_url, os.getenv('WEBHOOK_SECRET', ''))
+    uvicorn.run(app, host='0.0.0.0' if public_url else '127.0.0.1', port=int(os.getenv('PORT', '8000')),
+                access_log=False)
+
+
+if __name__ == '__main__':
+    main()
