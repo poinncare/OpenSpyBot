@@ -253,6 +253,8 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         payload = self.requests[-1][1]
         self.assertIn(b'filename="welcome.png"', payload)
         self.assertIn(b'@Example_Test_Bot', payload)
+        self.assertIn('Возможности бота:'.encode(), payload)
+        self.assertIn('2. Выберите "Автоматизация чатов"'.encode(), payload)
         self.assertNotIn(b'start=consent', payload)
 
     async def test_only_start_is_suggested_and_demo_button_sends_video_album(self):
@@ -273,7 +275,10 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b'filename="' + name + b'"', payload)
         self.assertIn(b'attach://video1', payload)
         self.assertIn(b'attach://video2', payload)
-        self.assertIn(b'@DialogSpyBot', payload)
+        self.assertIn('Демонстрация работы бота'.encode(), payload)
+        self.assertIn('Видео 1: Уведомление об изменении сообщения собеседником'.encode(), payload)
+        self.assertIn('Видео 2: Уведомление об удалении сообщения собеседником'.encode(), payload)
+        self.assertIn('Бот работает даже когда вы оффлайн!'.encode(), payload)
 
     async def test_protected_messages_are_ignored(self):
         await self.start_app(str(PEER))

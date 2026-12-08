@@ -10,13 +10,21 @@ COMMANDS = ({'command': 'start', 'description': 'Открыть инструкц
 ASSETS = Path(__file__).with_name('static')
 WELCOME_IMAGE = ASSETS / 'welcome.png'
 DEMO_FILES = ('demo-2-edited-message.mp4', 'demo-3-deleted-message.mp4')
-DEMO_CAPTION = 'Уведомления о правке и удалении сообщения. Записи @DialogSpyBot, проекта, вдохновившего Open Spy Bot.'
 WELCOME_TEXT = (
-    'Добро пожаловать!\n\n'
-    'Open Spy Bot присылает уведомления о правках и удалениях текстовых сообщений.\n\n'
-    'Нажмите «Подключить», откройте «Автоматизацию чатов» и добавьте @{username}. '
-    'Выберите нужные личные чаты и оставьте права действий выключенными.\n\n'
+    'Добро пожаловать!\n'
+    '🕵️\u200d♂️ Этот бот создан, чтобы помогать вам в переписке.\n\n'
+    'Возможности бота:\n'
+    '• Моментально пришлёт уведомление, если ваш собеседник изменит или удалит сообщение 🔔\n\n'
+    '❓ Подключить бот:\n'
+    '1. Нажмите кнопку "🔌 Подключить"\n'
+    '2. Выберите "Автоматизация чатов" и напишите в поле для ввода: @{username}\n\n'
     'Чтобы снова открыть это сообщение, отправьте /старт.'
+)
+DEMO_TEXT = (
+    'Демонстрация работы бота\n\n'
+    'Видео 1: Уведомление об изменении сообщения собеседником\n'
+    'Видео 2: Уведомление об удалении сообщения собеседником\n\n'
+    'Бот работает даже когда вы оффлайн!'
 )
 WELCOME_BUTTONS = {'inline_keyboard': [
     [{'text': 'Подключить', 'url': 'tg://settings/edit'}],
@@ -51,7 +59,7 @@ class Bot:
             attachment = f'video{number}'
             files[attachment] = (name, (ASSETS / name).read_bytes(), 'video/mp4')
             media.append({'type': 'video', 'media': f'attach://{attachment}'})
-        media[0]['caption'] = DEMO_CAPTION
+        media[0]['caption'] = DEMO_TEXT
         await self.telegram.call('sendMediaGroup', chat_id=self.owner, files=files, media=media)
 
     async def update(self, update):
