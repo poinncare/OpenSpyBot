@@ -265,9 +265,14 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'filename="welcome.png"', payload)
         self.assertIn(b'@Example_Test_Bot', payload)
         self.assertIn('<b>Возможности бота:</b>'.encode(), payload)
-        self.assertIn('<code>/старт</code>'.encode(), payload)
+        self.assertNotIn('Чтобы снова открыть это сообщение'.encode(), payload)
         self.assertIn(b'name="parse_mode"\r\n\r\nHTML', payload)
-        self.assertIn('2. Выберите "<b>Автоматизация чатов</b>"'.encode(), payload)
+        self.assertIn((
+            '<blockquote>❓ <b>Подключить бот:</b>\n'
+            '1. Нажмите кнопку "<b>🔌 Подключить</b>"\n'
+            '2. Выберите "<b>Автоматизация чатов</b>" и напишите в поле для ввода: '
+            '<b>@Example_Test_Bot</b></blockquote>'
+        ).encode(), payload)
         self.assertNotIn(b'start=consent', payload)
 
     async def test_only_start_is_suggested_and_demo_button_sends_video_album(self):

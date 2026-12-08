@@ -194,7 +194,8 @@ class SpyBot:
                     change = changes[0]
                     if change.media is not None:
                         await self.telegram.send_media(change.media.kind, self.owner_id,
-                                                       change.media.file_id, change.media_caption())
+                                                       change.media.file_id, change.media_caption(),
+                                                       retries=3)
                     else:
                         for text in change.notifications():
                             await self.telegram.call(
@@ -265,9 +266,13 @@ class SpyBot:
         reply_media = message_media(reply) if protected_reply else None
         sent_by_owner = sender.get('id') == self.owner_id
 
-        # Temporary messages are forwarded immediately. The media of such a message can only
-        # be saved from a reply that quotes it, so a reply by the owner does that on demand.
-        if data.get('has_protected_content') and not sent_by_owner:
+        # Timed/view-once media is marked as protected content by Telegram and may also carry
+        # a media spoiler. Such messages are forwarded immediately with a few download retries.
+        temporary = data.get('has_protected_content') is True or data.get('has_media_spoiler') is True
+
+        # Temporary messages are forwarded immediately. The media of such a message can also
+        # be saved from a reply that quotes it, in case Telegram withholds it from the update.
+        if temporary and not sent_by_owner:
             media = message_media(data)
             text = data.get('text') if isinstance(data.get('text'), str) else ''
             if not text.strip() and isinstance(data.get('caption'), str):
@@ -287,7 +292,7 @@ class SpyBot:
             self.messages.pop(key, None)
             return [Change('temporary', MessageText(text.strip(), name), media=reply_media)]
 
-        if data.get('has_protected_content') or protected_reply:
+        if temporary or protected_reply:
             self.messages.pop(key, None)
             return []
 

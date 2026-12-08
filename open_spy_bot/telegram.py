@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -47,8 +48,16 @@ class Telegram:
             raise TelegramError(method, data.get('error_code', response.status_code))
         return data.get('result')
 
-    async def download(self, file_id: str) -> bytes:
-        info = await self.call('getFile', file_id=file_id)
+    async def download(self, file_id: str, retries: int = 1) -> bytes:
+        info = None
+        for attempt in range(max(retries, 1)):
+            try:
+                info = await self.call('getFile', file_id=file_id)
+                break
+            except TelegramError:
+                if attempt + 1 >= max(retries, 1):
+                    raise
+                await asyncio.sleep(0.4)
         path = info.get('file_path') if isinstance(info, dict) else None
         if not isinstance(path, str) or not path:
             raise TelegramError('getFile')
@@ -59,7 +68,7 @@ class Telegram:
             raise TelegramError('download') from None
         return response.content
 
-    async def send_media(self, kind: str, chat_id, file_id: str, caption: str = ''):
+    async def send_media(self, kind: str, chat_id, file_id: str, caption: str = '', retries: int = 1):
         method, field, captioned = MEDIA_METHODS.get(kind, (None, None, False))
         if method is None:
             return
@@ -67,7 +76,7 @@ class Telegram:
         if captioned and caption:
             params.update(caption=caption, parse_mode='HTML')
         try:
-            content = await self.download(file_id)
+            content = await self.download(file_id, retries)
         except TelegramError:
             # Large files cannot be downloaded by bots, but a file_id can still be reused.
             params[field] = file_id
