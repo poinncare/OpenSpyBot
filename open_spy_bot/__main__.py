@@ -91,13 +91,17 @@ def create_app(token, public_url='', secret='', *,
                 return value
             return f'<{type(value).__name__}:{len(value)}>'
 
-        return JSONResponse({'hits': request.app.state.hits,
+        return JSONResponse({'hits': request.app.state.hits, 'attempts': request.app.state.attempts,
                              'updates': [{'at': item['at'], 'update': shape(item['update'])}
                                          for item in reversed(request.app.state.recent)]})
 
     async def webhook(request):
         supplied = request.headers.get('x-telegram-bot-api-secret-token', '')
-        if not public_url or not hmac.compare_digest(supplied.encode(), webhook_key.encode()):
+        authenticated = bool(public_url) and hmac.compare_digest(supplied.encode(), webhook_key.encode())
+        request.app.state.hits += 1
+        request.app.state.attempts.append({'at': int(time.time()), 'header': bool(supplied),
+                                           'authenticated': authenticated})
+        if not authenticated:
             return PlainTextResponse('Forbidden', status_code=403)
         try:
             update = await request.json()
@@ -105,7 +109,6 @@ def create_app(token, public_url='', secret='', *,
             return PlainTextResponse('Bad request', status_code=400)
         if not isinstance(update, dict):
             return PlainTextResponse('Bad request', status_code=400)
-        request.app.state.hits += 1
         request.app.state.recent.append({'at': int(time.time()), 'update': update})
         try:
             await request.app.state.bot.update(update)
@@ -125,6 +128,7 @@ def create_app(token, public_url='', secret='', *,
     ])
     app.state.recent = deque(maxlen=20)
     app.state.hits = 0
+    app.state.attempts = deque(maxlen=10)
     return app
 
 
