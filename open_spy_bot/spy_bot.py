@@ -12,6 +12,8 @@ _RETENTION = 24 * 60 * 60
 _CACHE_LIMIT = 2000
 _PENDING_LIMIT = 20
 _QUOTE_LIMIT = 4000  # Leave room for the heading and labels in Telegram's text limit.
+_CAPTION_LIMIT = 1024
+_MEDIA_FIELDS = ('video', 'animation', 'audio', 'voice', 'video_note', 'document', 'sticker')
 
 
 @dataclass(frozen=True)
@@ -28,13 +30,22 @@ class CachedText:
 
 
 @dataclass(frozen=True)
+class Media:
+    kind: str
+    file_id: str
+
+
+@dataclass(frozen=True)
 class Change:
     kind: str
     content: MessageText
     previous_text: str | None = None
+    media: Media | None = None
 
     def heading(self):
         name = self.content.username
+        if self.kind == 'temporary':
+            return f'@{name} отправил временное сообщение:' if name else 'Временное сообщение:'
         edited = self.kind == 'edited'
         if name:
             action = 'изменил' if edited else 'удалил'
@@ -60,6 +71,22 @@ class Change:
         for quote in quote_parts(text):
             yield f'{heading}\n<b>New:</b>\n{quote}'
 
+    def media_caption(self):
+        heading = f'<b>{escape(self.heading())}</b>'
+        text = self.content.text.strip()
+        if not text:
+            return heading
+        return f'{heading}\n{escape(clip(text, _CAPTION_LIMIT - len(heading) - 1))}'
+
+
+def clip(text, limit):
+    width = 0
+    for index, char in enumerate(text):
+        width += 2 if ord(char) > 0xFFFF else 1
+        if width > max(limit, 0):
+            return text[:index] + ('…' if index else '')
+    return text
+
 
 def blockquote(text):
     return f'<blockquote>{escape(text)}</blockquote>'
@@ -78,6 +105,21 @@ def quote_parts(text):
 
 def positive_id(value):
     return type(value) is int and value > 0
+
+
+def message_media(data):
+    if not isinstance(data, dict):
+        return None
+    photo = data.get('photo')
+    if isinstance(photo, list):
+        sizes = [item for item in photo if isinstance(item, dict) and isinstance(item.get('file_id'), str)]
+        if sizes:
+            return Media('photo', sizes[-1]['file_id'])
+    for field in _MEDIA_FIELDS:
+        item = data.get(field)
+        if isinstance(item, dict) and isinstance(item.get('file_id'), str):
+            return Media(field, item['file_id'])
+    return None
 
 
 class SpyBot:
@@ -149,10 +191,15 @@ class SpyBot:
             if delivery is not None:
                 _, changes = delivery
                 while changes:
-                    for text in changes[0].notifications():
-                        await self.telegram.call(
-                            'sendMessage', chat_id=self.owner_id, text=text, parse_mode='HTML',
-                            link_preview_options={'is_disabled': True})
+                    change = changes[0]
+                    if change.media is not None:
+                        await self.telegram.send_media(change.media.kind, self.owner_id,
+                                                       change.media.file_id, change.media_caption())
+                    else:
+                        for text in change.notifications():
+                            await self.telegram.call(
+                                'sendMessage', chat_id=self.owner_id, text=text, parse_mode='HTML',
+                                link_preview_options={'is_disabled': True})
                     changes.popleft()
                 del self.pending[update_id]
             self.processed.append(update_id)
@@ -214,12 +261,38 @@ class SpyBot:
         username = username if isinstance(username, str) and _USERNAME.fullmatch(username) else ''
 
         reply = data.get('reply_to_message')
-        if data.get('has_protected_content') or (isinstance(reply, dict) and reply.get('has_protected_content')):
+        protected_reply = isinstance(reply, dict) and reply.get('has_protected_content') is True
+        reply_media = message_media(reply) if protected_reply else None
+        sent_by_owner = sender.get('id') == self.owner_id
+
+        # Temporary messages are forwarded immediately. The media of such a message can only
+        # be saved from a reply that quotes it, so a reply by the owner does that on demand.
+        if data.get('has_protected_content') and not sent_by_owner:
+            media = message_media(data)
+            text = data.get('text') if isinstance(data.get('text'), str) else ''
+            if not text.strip() and isinstance(data.get('caption'), str):
+                text = data['caption']
+            self.messages.pop(key, None)
+            if not text.strip() and media is None:
+                return []
+            return [Change('temporary', MessageText(text.strip(), username), media=media)]
+
+        if sent_by_owner and reply_media is not None:
+            quoted = reply.get('from')
+            name = quoted.get('username') if isinstance(quoted, dict) else None
+            name = name if isinstance(name, str) and _USERNAME.fullmatch(name) else ''
+            text = reply.get('caption') if isinstance(reply.get('caption'), str) else ''
+            if not text.strip() and isinstance(data.get('text'), str):
+                text = data['text']
+            self.messages.pop(key, None)
+            return [Change('temporary', MessageText(text.strip(), name), media=reply_media)]
+
+        if data.get('has_protected_content') or protected_reply:
             self.messages.pop(key, None)
             return []
 
         text = data.get('text')
-        if (sender.get('id') == self.owner_id
+        if (sent_by_owner
                 or not isinstance(text, str) or not text.strip() or len(text) > 4096):
             self.messages.pop(key, None)
             return []

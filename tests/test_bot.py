@@ -54,6 +54,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.connections = {'test-connection': connection(owner=owner_id)}
         self.send_errors = []
+        self.downloads = []
         self.poll_advanced = asyncio.Event()
         app = create_app('mock-token', owner_id, '' if polling else 'https://example.test', SECRET,
                          chat_ids=parse_chat_ids(chat_ids), excluded_chat_ids={EXCLUDED},
@@ -64,8 +65,12 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def telegram(self, request):
         self.assertEqual(request.url.host, 'api.telegram.org')
+        if request.method == 'GET' and '/file/' in request.url.path:
+            self.downloads.append(request.url.path)
+            return httpx.Response(200, content=b'file-bytes')
         method = request.url.path.rsplit('/', 1)[-1]
-        if method in ('sendPhoto', 'sendMediaGroup'):
+        if method in ('sendPhoto', 'sendMediaGroup', 'sendVideo', 'sendAnimation', 'sendAudio',
+                      'sendVoice', 'sendVideoNote', 'sendDocument', 'sendSticker'):
             self.requests.append((method, request.content))
             return httpx.Response(200, json={'ok': True, 'result': True})
 
@@ -78,6 +83,8 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             result = self.connections[params['business_connection_id']]
         elif method == 'getWebhookInfo':
             result = {'url': ''}
+        elif method == 'getFile':
+            result = {'file_path': 'photos/file.jpg'}
         elif method == 'getUpdates':
             if params['offset'] == 0:
                 result = [message(1), deleted(2, 501)]
@@ -293,10 +300,41 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<i>Бот работает даже когда вы оффлайн!</i>'.encode(), payload)
         self.assertIn(b'"parse_mode": "HTML"', payload)
 
-    async def test_protected_messages_are_ignored(self):
+    async def test_temporary_messages_are_forwarded_immediately(self):
         await self.start_app(str(PEER))
-        await self.webhook(message(1))
-        await self.webhook(message(2, edited=True, has_protected_content=True))
-        await self.webhook(deleted(3, 501))
-        await self.webhook(message(4, edited=True, reply_to_message={'has_protected_content': True}))
+        await self.webhook(message(1, has_protected_content=True))
+        await self.webhook(message(2, message_id=502, text=None, caption='секрет',
+                                   has_protected_content=True,
+                                   photo=[{'file_id': 'secret-photo', 'file_unique_id': 'id',
+                                           'width': 1, 'height': 1}]))
+        await self.webhook(deleted(3, 501, 502))
+        self.assertEqual([plain(p['text']) for p in self.posts()],
+                         ['@sender_one отправил временное сообщение:\nПервый <текст> & слово'])
+        self.assertEqual([method for method, _ in self.requests].count('sendPhoto'), 1)
+        self.assertEqual(self.downloads, ['/file/botmock-token/photos/file.jpg'])
+
+    async def test_temporary_media_is_saved_from_a_reply(self):
+        await self.start_app(str(PEER))
+        await self.webhook(message(1, text='сохрани', username='owner_test',
+                                   **{'from': {'id': OWNER, 'is_bot': False, 'username': 'owner_test'}},
+                                   reply_to_message={'message_id': 500, 'date': 1760000000,
+                                                     'has_protected_content': True, 'caption': 'из ответа',
+                                                     'from': {'id': PEER, 'is_bot': False,
+                                                              'username': 'sender_one'},
+                                                     'photo': [{'file_id': 'reply-photo', 'file_unique_id': 'id',
+                                                                'width': 1, 'height': 1}]}))
+        self.assertEqual([method for method, _ in self.requests].count('sendPhoto'), 1)
+        self.assertEqual(self.downloads, ['/file/botmock-token/photos/file.jpg'])
+        payload = next(payload for method, payload in self.requests if method == 'sendPhoto')
+        self.assertIn('из ответа'.encode(), payload)
+        self.assertIn('@sender_one отправил временное сообщение'.encode(), payload)
+
+    async def test_ordinary_media_and_owner_temporary_messages_stay_silent(self):
+        await self.start_app(str(PEER))
+        await self.webhook(message(1, text=None, message_id=503,
+                                   photo=[{'file_id': 'ordinary', 'file_unique_id': 'id',
+                                           'width': 1, 'height': 1}]))
+        await self.webhook(message(2, message_id=504, has_protected_content=True,
+                                   **{'from': {'id': OWNER, 'is_bot': False, 'username': 'owner_test'}}))
         self.assertFalse(self.posts())
+        self.assertEqual(self.downloads, [])
