@@ -14,7 +14,7 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from .bot import Bot
+from .bot import COMMANDS, Bot
 from .spy_bot import positive_id
 from .telegram import Telegram, TelegramError
 
@@ -62,6 +62,7 @@ def create_app(token, owner_id, public_url='', secret='', *,
                                     secret_token=webhook_key, allowed_updates=bot.allowed_updates, **delivery)
             elif (await telegram.call('getWebhookInfo')).get('url'):
                 raise ValueError('A Telegram webhook is active. Remove it before switching to long polling.')
+            await telegram.call('setMyCommands', commands=COMMANDS)
             log.info('Bot ready: @%s (%s)', bot.username, 'webhook' if public_url else 'polling')
             polling = asyncio.create_task(poll(bot)) if not public_url else None
             try:

@@ -1,12 +1,16 @@
 import logging
 from pathlib import Path
 
-from .spy_bot import BUSINESS_UPDATES, Change, MessageText, SpyBot
+from .spy_bot import BUSINESS_UPDATES, SpyBot
 from .telegram import TelegramError
 
 log = logging.getLogger(__name__)
 UPDATES = ('message', 'callback_query')
-WELCOME_IMAGE = Path(__file__).with_name('static') / 'welcome.png'
+COMMANDS = ({'command': 'start', 'description': 'Открыть инструкцию по подключению'},)
+ASSETS = Path(__file__).with_name('static')
+WELCOME_IMAGE = ASSETS / 'welcome.png'
+DEMO_FILES = ('demo-2-edited-message.mp4', 'demo-3-deleted-message.mp4')
+DEMO_CAPTION = 'Уведомления о правке и удалении сообщения. Записи @DialogSpyBot, проекта, вдохновившего Open Spy Bot.'
 WELCOME_TEXT = (
     'Добро пожаловать!\n\n'
     'Open Spy Bot присылает уведомления о правках и удалениях текстовых сообщений.\n\n'
@@ -41,10 +45,14 @@ class Bot:
         )
 
     async def send_demo(self):
-        edited = Change('edited', MessageText('Встречаемся в 16:00.', 'example'), 'Встречаемся в 15:00.')
-        deleted = Change('deleted', MessageText('Встречу перенесли.', 'example'))
-        text = '\n\n'.join(['Демонстрация работы бота', *edited.notifications(), *deleted.notifications()])
-        await self.telegram.call('sendMessage', chat_id=self.owner, text=text, parse_mode='HTML')
+        files = {}
+        media = []
+        for number, name in enumerate(DEMO_FILES, start=1):
+            attachment = f'video{number}'
+            files[attachment] = (name, (ASSETS / name).read_bytes(), 'video/mp4')
+            media.append({'type': 'video', 'media': f'attach://{attachment}'})
+        media[0]['caption'] = DEMO_CAPTION
+        await self.telegram.call('sendMediaGroup', chat_id=self.owner, files=files, media=media)
 
     async def update(self, update):
         if self.spy and any(kind in update for kind in BUSINESS_UPDATES):
@@ -76,5 +84,3 @@ class Bot:
         command = words[0].split('@', 1)[0] if words else ''
         if command in ('/start', '/старт'):
             await self.display_welcome()
-        elif command == '/demo':
-            await self.send_demo()

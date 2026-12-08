@@ -65,7 +65,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def telegram(self, request):
         self.assertEqual(request.url.host, 'api.telegram.org')
         method = request.url.path.rsplit('/', 1)[-1]
-        if method == 'sendPhoto':
+        if method in ('sendPhoto', 'sendMediaGroup'):
             self.requests.append((method, request.content))
             return httpx.Response(200, json={'ok': True, 'result': True})
 
@@ -89,7 +89,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             if code:
                 return httpx.Response(code, json={'ok': False, 'error_code': code})
         else:
-            self.assertIn(method, ('setWebhook', 'sendMessage', 'answerCallbackQuery'))
+            self.assertIn(method, ('setWebhook', 'sendMessage', 'answerCallbackQuery', 'setMyCommands'))
         return httpx.Response(200, json={'ok': True, 'result': result})
 
     async def webhook(self, update, *, authenticated=True, status=200):
@@ -163,7 +163,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.webhook(message(4))
         await self.webhook(deleted(5, 501))
         self.assertFalse(self.posts())
-        self.assertEqual([method for method, _ in self.requests], ['getMe', 'setWebhook', 'getBusinessConnection'])
+        self.assertEqual([method for method, _ in self.requests], ['getMe', 'setWebhook', 'setMyCommands', 'getBusinessConnection'])
 
     async def test_revocation_purges_cached_text_and_blocks_privileged_connection(self):
         await self.start_app(str(PEER))
@@ -249,13 +249,31 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.direct(1, '/start', PEER)
         await self.direct(2, '/stop')
         await self.direct(3, '/старт')
-        self.assertEqual([name for name, _ in self.requests], ['getMe', 'setWebhook', 'sendPhoto'])
+        self.assertEqual([name for name, _ in self.requests], ['getMe', 'setWebhook', 'setMyCommands', 'sendPhoto'])
         payload = self.requests[-1][1]
         self.assertIn(b'filename="welcome.png"', payload)
         self.assertIn(b'@Example_Test_Bot', payload)
         self.assertNotIn(b'start=consent', payload)
-        await self.direct(4, '/demo')
-        self.assertIn('Демонстрация работы бота', self.posts()[0]['text'])
+
+    async def test_only_start_is_suggested_and_demo_button_sends_video_album(self):
+        await self.start_app()
+        self.assertEqual(self.requests[2], ('setMyCommands', {
+            'commands': [{'command': 'start', 'description': 'Открыть инструкцию по подключению'}],
+        }))
+        await self.direct(1, '/demo')
+        self.assertEqual(len(self.requests), 3)
+        await self.webhook({'update_id': 2, 'callback_query': {
+            'id': 'private-demo', 'data': 'demo', 'from': {'id': OWNER},
+            'message': {'chat': {'id': OWNER, 'type': 'private'}},
+        }})
+        self.assertEqual(self.requests[-2][0], 'answerCallbackQuery')
+        method, payload = self.requests[-1]
+        self.assertEqual(method, 'sendMediaGroup')
+        for name in (b'demo-2-edited-message.mp4', b'demo-3-deleted-message.mp4'):
+            self.assertIn(b'filename="' + name + b'"', payload)
+        self.assertIn(b'attach://video1', payload)
+        self.assertIn(b'attach://video2', payload)
+        self.assertIn(b'@DialogSpyBot', payload)
 
     async def test_protected_messages_are_ignored(self):
         await self.start_app(str(PEER))
