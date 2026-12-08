@@ -123,24 +123,24 @@ def message_media(data):
 
 
 class SpyBot:
-    def __init__(self, owner_id, chat_ids, excluded_chat_ids, telegram):
-        self.owner_id = owner_id
+    def __init__(self, user_id, chat_ids, excluded_chat_ids, telegram, *, connection_data=None):
+        self.user_id = user_id
         self.chat_ids = chat_ids
         self.excluded_chat_ids = excluded_chat_ids
         self.telegram = telegram
-        self.connection: tuple[str, bool] | None = None
+        self.connection: tuple[str, bool] | None = self._user_connection(connection_data)
         self.last_change: tuple[int, float] | None = None
         self.messages: OrderedDict[tuple[int, int], CachedText] = OrderedDict()
         self.pending: OrderedDict[int, tuple[float, deque[Change]]] = OrderedDict()
         self.processed: deque[int] = deque(maxlen=512)
         self.lock = asyncio.Lock()
 
-    def _owner_connection(self, data):
+    def _user_connection(self, data):
         if not isinstance(data, dict):
             return None
         user = data.get('user')
         connection_id = data.get('id')
-        if (not isinstance(user, dict) or user.get('id') != self.owner_id
+        if (not isinstance(user, dict) or user.get('id') != self.user_id
                 or not isinstance(connection_id, str) or not connection_id):
             return None
         rights = data.get('rights', {})
@@ -170,7 +170,7 @@ class SpyBot:
             if self.last_change and update_id <= self.last_change[0] and now - self.last_change[1] < _RETENTION:
                 return
             if 'business_connection' in update:
-                connection = self._owner_connection(update['business_connection'])
+                connection = self._user_connection(update['business_connection'])
                 if connection is not None:
                     if self.connection != connection:
                         self.messages.clear()
@@ -193,13 +193,13 @@ class SpyBot:
                 while changes:
                     change = changes[0]
                     if change.media is not None:
-                        await self.telegram.send_media(change.media.kind, self.owner_id,
+                        await self.telegram.send_media(change.media.kind, self.user_id,
                                                        change.media.file_id, change.media_caption(),
                                                        retries=3)
                     else:
                         for text in change.notifications():
                             await self.telegram.call(
-                                'sendMessage', chat_id=self.owner_id, text=text, parse_mode='HTML',
+                                'sendMessage', chat_id=self.user_id, text=text, parse_mode='HTML',
                                 link_preview_options={'is_disabled': True})
                     changes.popleft()
                 del self.pending[update_id]
@@ -252,7 +252,7 @@ class SpyBot:
 
         if self.connection is None:
             current = await self.telegram.call('getBusinessConnection', business_connection_id=connection_id)
-            connection = self._owner_connection(current)
+            connection = self._user_connection(current)
             if connection is not None and connection[0] == connection_id:
                 self.connection = connection
         if self.connection != (connection_id, True):
@@ -264,7 +264,7 @@ class SpyBot:
         reply = data.get('reply_to_message')
         protected_reply = isinstance(reply, dict) and reply.get('has_protected_content') is True
         reply_media = message_media(reply) if protected_reply else None
-        sent_by_owner = sender.get('id') == self.owner_id
+        sent_by_user = sender.get('id') == self.user_id
 
         # Timed/view-once media is marked as protected content by Telegram and may also carry
         # a media spoiler. Such messages are forwarded immediately with a few download retries.
@@ -272,7 +272,7 @@ class SpyBot:
 
         # Temporary messages are forwarded immediately. The media of such a message can also
         # be saved from a reply that quotes it, in case Telegram withholds it from the update.
-        if temporary and not sent_by_owner:
+        if temporary and not sent_by_user:
             media = message_media(data)
             text = data.get('text') if isinstance(data.get('text'), str) else ''
             if not text.strip() and isinstance(data.get('caption'), str):
@@ -282,7 +282,7 @@ class SpyBot:
                 return []
             return [Change('temporary', MessageText(text.strip(), username), media=media)]
 
-        if sent_by_owner and reply_media is not None:
+        if sent_by_user and reply_media is not None:
             quoted = reply.get('from')
             name = quoted.get('username') if isinstance(quoted, dict) else None
             name = name if isinstance(name, str) and _USERNAME.fullmatch(name) else ''
@@ -297,7 +297,7 @@ class SpyBot:
             return []
 
         text = data.get('text')
-        if (sent_by_owner
+        if (sent_by_user
                 or not isinstance(text, str) or not text.strip() or len(text) > 4096):
             self.messages.pop(key, None)
             return []

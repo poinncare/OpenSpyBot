@@ -10,7 +10,7 @@ import httpx
 
 from open_spy_bot.__main__ import create_app, parse_chat_ids
 
-OWNER = 100001
+USER = 100001
 PEER = 100002
 OTHER = 100003
 EXCLUDED = 100004
@@ -18,9 +18,9 @@ SECRET = 'test-webhook-secret-value-0123456789'
 EVENTS = {'business_connection', 'business_message', 'edited_business_message', 'deleted_business_messages'}
 
 
-def connection(connection_id='test-connection', owner=OWNER, *, enabled=True, rights=None):
-    data = {'id': connection_id, 'user': {'id': owner, 'first_name': 'Owner', 'is_bot': False},
-            'user_chat_id': owner, 'date': 1760000000, 'is_enabled': enabled}
+def connection(connection_id='test-connection', user_id=USER, *, enabled=True, rights=None):
+    data = {'id': connection_id, 'user': {'id': user_id, 'first_name': 'User', 'is_bot': False},
+            'user_chat_id': user_id, 'date': 1760000000, 'is_enabled': enabled}
     if rights is not None:
         data['rights'] = rights
     return data
@@ -50,13 +50,13 @@ def plain(text):
 
 
 class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
-    async def start_app(self, chat_ids='', *, polling=False, owner_id=OWNER):
+    async def start_app(self, chat_ids='', *, polling=False, user_id=USER):
         self.requests = []
-        self.connections = {'test-connection': connection(owner=owner_id)}
+        self.connections = {'test-connection': connection(user_id=user_id)}
         self.send_errors = []
         self.downloads = []
         self.poll_advanced = asyncio.Event()
-        app = create_app('mock-token', owner_id, '' if polling else 'https://example.test', SECRET,
+        app = create_app('mock-token', '' if polling else 'https://example.test', SECRET,
                          chat_ids=parse_chat_ids(chat_ids), excluded_chat_ids={EXCLUDED},
                          transport=httpx.MockTransport(self.telegram))
         await self.enterAsyncContext(app.router.lifespan_context(app))
@@ -104,7 +104,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post('/telegram/webhook', json=update, headers=headers)
         self.assertEqual(response.status_code, status if authenticated else 403)
 
-    async def direct(self, number, command, peer=OWNER):
+    async def direct(self, number, command, peer=USER):
         await self.webhook({'update_id': number, 'message': {
             'text': command, 'from': {'id': peer}, 'chat': {'id': peer, 'type': 'private'}}})
 
@@ -131,7 +131,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(posts[1]['text'].startswith('<b>@sender_one удалил сообщение:</b>'))
         self.assertIn('&lt;b&gt; &amp;', posts[0]['text'])
         for post in posts:
-            self.assertEqual(post['chat_id'], OWNER)
+            self.assertEqual(post['chat_id'], USER)
             self.assertFalse(post.get('protect_content', False))
             self.assertNotIn('business_connection_id', post)
 
@@ -149,20 +149,20 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
                          '@sender_one изменил сообщение:\nNew:\nПервая полученная версия')
 
     async def test_only_other_authors_trigger_ordinary_edit_and_deletion_alerts(self):
-        for owner_id in (OWNER, OTHER):
-            with self.subTest(owner_id=owner_id):
-                await self.start_app(str(PEER), owner_id=owner_id)
-                owner = {'id': owner_id, 'is_bot': False, 'first_name': 'Owner', 'username': 'owner_test'}
-                await self.webhook(message(1, text='Исходный текст владельца', **{'from': owner}))
-                await self.webhook(message(2, edited=True, text='Правка владельца', **{'from': owner}))
+        for user_id in (USER, OTHER):
+            with self.subTest(user_id=user_id):
+                await self.start_app(str(PEER), user_id=user_id)
+                user = {'id': user_id, 'is_bot': False, 'first_name': 'User', 'username': 'user_test'}
+                await self.webhook(message(1, text='Исходный текст пользователя', **{'from': user}))
+                await self.webhook(message(2, edited=True, text='Правка пользователя', **{'from': user}))
                 self.assertEqual(self.posts(), [])
 
                 await self.webhook(message(3, message_id=502, text='Текст собеседника'))
                 await self.webhook(message(4, message_id=502, edited=True, text='Правка собеседника'))
                 await self.webhook(deleted(5, 501, 502))
                 self.assertEqual([(post['chat_id'], plain(post['text'])) for post in self.posts()], [
-                    (owner_id, '@sender_one изменил сообщение:\nOld:\nТекст собеседника\nNew:\nПравка собеседника'),
-                    (owner_id, '@sender_one удалил сообщение:\nПравка собеседника'),
+                    (user_id, '@sender_one изменил сообщение:\nOld:\nТекст собеседника\nNew:\nПравка собеседника'),
+                    (user_id, '@sender_one удалил сообщение:\nПравка собеседника'),
                 ])
 
     async def test_unauthenticated_unselected_excluded_and_foreign_messages_cannot_be_recovered(self):
@@ -170,7 +170,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.webhook(message(1), authenticated=False)
         await self.webhook(message(2, chat_id=EXCLUDED))
         await self.webhook(message(3, chat_id=OTHER))
-        self.connections['test-connection'] = connection(owner=OTHER)
+        self.connections['test-connection'] = connection(user_id=OTHER)
         await self.webhook(message(4))
         await self.webhook(deleted(5, 501))
         self.assertFalse(self.posts())
@@ -260,7 +260,8 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.direct(1, '/start', PEER)
         await self.direct(2, '/stop')
         await self.direct(3, '/старт')
-        self.assertEqual([name for name, _ in self.requests], ['getMe', 'setWebhook', 'setMyCommands', 'sendPhoto'])
+        self.assertEqual([name for name, _ in self.requests],
+                         ['getMe', 'setWebhook', 'setMyCommands', 'sendPhoto', 'sendPhoto'])
         payload = self.requests[-1][1]
         self.assertIn(b'filename="welcome.png"', payload)
         self.assertIn(b'@Example_Test_Bot', payload)
@@ -283,8 +284,8 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.direct(1, '/demo')
         self.assertEqual(len(self.requests), 3)
         await self.webhook({'update_id': 2, 'callback_query': {
-            'id': 'private-demo', 'data': 'demo', 'from': {'id': OWNER},
-            'message': {'chat': {'id': OWNER, 'type': 'private'}},
+            'id': 'private-demo', 'data': 'demo', 'from': {'id': USER},
+            'message': {'chat': {'id': USER, 'type': 'private'}},
         }})
         self.assertEqual(self.requests[-2][0], 'answerCallbackQuery')
         method, payload = self.requests[-1]
@@ -321,7 +322,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_temporary_media_is_saved_from_a_reply(self):
         await self.start_app(str(PEER))
         await self.webhook(message(1, text='сохрани', username='owner_test',
-                                   **{'from': {'id': OWNER, 'is_bot': False, 'username': 'owner_test'}},
+                                   **{'from': {'id': USER, 'is_bot': False, 'username': 'user_test'}},
                                    reply_to_message={'message_id': 500, 'date': 1760000000,
                                                      'has_protected_content': True, 'caption': 'из ответа',
                                                      'from': {'id': PEER, 'is_bot': False,
@@ -334,12 +335,12 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('из ответа'.encode(), payload)
         self.assertIn('@sender_one отправил временное сообщение'.encode(), payload)
 
-    async def test_ordinary_media_and_owner_temporary_messages_stay_silent(self):
+    async def test_ordinary_media_and_user_temporary_messages_stay_silent(self):
         await self.start_app(str(PEER))
         await self.webhook(message(1, text=None, message_id=503,
                                    photo=[{'file_id': 'ordinary', 'file_unique_id': 'id',
                                            'width': 1, 'height': 1}]))
         await self.webhook(message(2, message_id=504, has_protected_content=True,
-                                   **{'from': {'id': OWNER, 'is_bot': False, 'username': 'owner_test'}}))
+                                   **{'from': {'id': USER, 'is_bot': False, 'username': 'user_test'}}))
         self.assertFalse(self.posts())
         self.assertEqual(self.downloads, [])

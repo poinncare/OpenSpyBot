@@ -37,10 +37,10 @@ async def poll(bot):
             await asyncio.sleep(5)
 
 
-def create_app(token, owner_id, public_url='', secret='', *,
-               chat_ids=frozenset(), excluded_chat_ids=frozenset(), transport=None):
-    if not token or not positive_id(owner_id):
-        raise ValueError('Set BOT_TOKEN and a positive OWNER_TELEGRAM_ID')
+def create_app(token, public_url='', secret='', *,
+               chat_ids=None, excluded_chat_ids=frozenset(), transport=None):
+    if not token:
+        raise ValueError('Set BOT_TOKEN')
     if public_url:
         url = urlsplit(public_url)
         if url.scheme != 'https' or not url.hostname or url.path or url.query or url.fragment or url.username:
@@ -54,10 +54,10 @@ def create_app(token, owner_id, public_url='', secret='', *,
         async with httpx.AsyncClient(timeout=35, transport=transport, trust_env=False) as http:
             telegram = Telegram(token, http)
             identity = await telegram.call('getMe')
-            bot = Bot(owner_id, identity['username'], telegram, chat_ids, excluded_chat_ids)
+            bot = Bot(identity['username'], telegram, chat_ids, excluded_chat_ids)
             app.state.bot = bot
             if public_url:
-                delivery = {'max_connections': 1} if bot.spy else {}
+                delivery = {'max_connections': 1} if bot.notifications_enabled else {}
                 await telegram.call('setWebhook', url=f'{public_url}/telegram/webhook',
                                     secret_token=webhook_key, allowed_updates=bot.allowed_updates, **delivery)
             elif (await telegram.call('getWebhookInfo')).get('url'):
@@ -123,9 +123,10 @@ def main():
     public_url = os.getenv('WEBHOOK_BASE_URL', '').rstrip('/')
     excluded = frozenset(int(peer) for peer in os.getenv('TELEGRAM_EXCLUDED_CHAT_IDS', '').split(',')
                          if peer.strip())
-    app = create_app(os.getenv('BOT_TOKEN', ''), int(os.getenv('OWNER_TELEGRAM_ID', '0')),
-                     public_url, os.getenv('WEBHOOK_SECRET', ''),
-                     chat_ids=parse_chat_ids(os.getenv('SPY_BOT_CHAT_IDS', '')), excluded_chat_ids=excluded)
+    app = create_app(os.getenv('BOT_TOKEN', ''), public_url=public_url,
+                     secret=os.getenv('WEBHOOK_SECRET', ''),
+                     chat_ids=parse_chat_ids(os.getenv('SPY_BOT_CHAT_IDS', 'all')),
+                     excluded_chat_ids=excluded)
     uvicorn.run(app, host='0.0.0.0' if public_url else '127.0.0.1', port=int(os.getenv('PORT', '8000')),
                 access_log=False)
 
