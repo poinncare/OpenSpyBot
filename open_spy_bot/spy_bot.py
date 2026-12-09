@@ -144,8 +144,11 @@ class SpyBot:
                 or not isinstance(connection_id, str) or not connection_id):
             return None
         rights = data.get('rights', {})
+        can_read_messages = rights.get('can_read_messages', False) if isinstance(rights, dict) else None
         allowed = (data.get('is_enabled') is True and isinstance(rights, dict)
-                   and all(value is False for value in rights.values()))
+                   and (can_read_messages is True or can_read_messages is False)
+                   and all(value is False for name, value in rights.items()
+                           if name != 'can_read_messages'))
         return connection_id, allowed
 
     def _expire(self, now):
