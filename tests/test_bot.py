@@ -274,14 +274,14 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         payload = self.requests[-1][1]
         self.assertIn(b'filename="welcome.png"', payload)
         self.assertIn(b'@Example_Test_Bot', payload)
-        self.assertIn('<b>Возможности бота:</b>'.encode(), payload)
+        self.assertIn('<i>Возможности бота:'.encode(), payload)
         self.assertNotIn('Чтобы снова открыть это сообщение'.encode(), payload)
         self.assertIn(b'name="parse_mode"\r\n\r\nHTML', payload)
         self.assertIn((
-            '<blockquote>❓ <b>Подключить бот:</b>\n'
-            '1. Нажмите кнопку "<b>🔌 Подключить</b>"\n'
-            '2. Выберите "<b>Автоматизация чатов</b>" и напишите в поле для ввода: '
-            '<b>@Example_Test_Bot</b></blockquote>'
+            '<blockquote>❓ Подключить бот:\n'
+            '1. Нажмите кнопку "🔌 Подключить"\n'
+            '2. Выберите "Автоматизация чатов" и напишите в поле для ввода: '
+            '<code>@Example_Test_Bot</code></blockquote>'
         ).encode(), payload)
         self.assertNotIn(b'start=consent', payload)
 
@@ -300,7 +300,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         method, payload = self.requests[-1]
         self.assertEqual(method, 'sendMediaGroup')
         filenames = (
-            b'demo-1-setup-placeholder.mp4',
+            b'demo-1-timed-media.mp4',
             b'demo-2-edited-message.mp4',
             b'demo-3-deleted-message.mp4',
         )
@@ -312,7 +312,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<b>Видео 1:</b> Скачивание медиа с таймером'.encode(), payload)
         self.assertIn('<b>Видео 2:</b> Уведомление об изменении сообщения собеседником'.encode(), payload)
         self.assertIn('<b>Видео 3:</b> Уведомление об удалении сообщения собеседником'.encode(), payload)
-        self.assertIn('<i>Бот работает даже когда вы оффлайн!</i>'.encode(), payload)
+        self.assertIn('<b>Бот работает даже когда вы оффлайн!</b>'.encode(), payload)
         self.assertIn(b'"parse_mode": "HTML"', payload)
 
     async def test_temporary_messages_are_forwarded_immediately(self):
