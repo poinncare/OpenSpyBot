@@ -12,6 +12,7 @@ _RETENTION = 24 * 60 * 60
 _CACHE_LIMIT = 2000
 _PENDING_LIMIT = 20
 _QUOTE_LIMIT = 4000  # Leave room for the heading and labels in Telegram's text limit.
+_MAX_DELETION_QUOTES = 99  # Telegram allows 100 entities, including the bold heading.
 _CAPTION_LIMIT = 1024
 _MEDIA_FIELDS = ('video', 'animation', 'audio', 'voice', 'video_note', 'document', 'sticker')
 
@@ -36,6 +37,12 @@ class Media:
 
 
 @dataclass(frozen=True)
+class Notification:
+    text: str
+    media: Media | None = None
+
+
+@dataclass(frozen=True)
 class Change:
     kind: str
     content: MessageText
@@ -53,23 +60,26 @@ class Change:
         return 'Сообщение изменено:' if edited else 'Сообщение удалено:'
 
     def notifications(self):
+        if self.media is not None:
+            yield Notification(self.media_caption(), self.media)
+            return
         edited = self.kind == 'edited'
         heading = f'<b>{self.heading()}</b>'
         text = self.content.text
         if not edited:
             for quote in quote_parts(text):
-                yield f'{heading}\n{quote}'
+                yield Notification(f'{heading}\n{quote}')
             return
 
         old = self.previous_text
         if old is not None and len((old + text).encode('utf-16-le')) // 2 <= _QUOTE_LIMIT:
-            yield f'{heading}\n<b>Old:</b>\n{blockquote(old)}\n<b>New:</b>\n{blockquote(text)}'
+            yield Notification(f'{heading}\n<b>Old:</b>\n{blockquote(old)}\n<b>New:</b>\n{blockquote(text)}')
             return
         if old is not None:
             for quote in quote_parts(old):
-                yield f'{heading}\n<b>Old:</b>\n{quote}'
+                yield Notification(f'{heading}\n<b>Old:</b>\n{quote}')
         for quote in quote_parts(text):
-            yield f'{heading}\n<b>New:</b>\n{quote}'
+            yield Notification(f'{heading}\n<b>New:</b>\n{quote}')
 
     def media_caption(self):
         heading = f'<b>{escape(self.heading())}</b>'
@@ -93,14 +103,41 @@ def blockquote(text):
 
 
 def quote_parts(text):
+    return (blockquote(part) for part in text_parts(text))
+
+
+def text_parts(text):
     start = width = 0
     for index, char in enumerate(text):
         length = 2 if ord(char) > 0xFFFF else 1
         if width + length > _QUOTE_LIMIT:
-            yield blockquote(text[start:index])
+            yield text[start:index]
             start, width = index, 0
         width += length
-    yield blockquote(text[start:])
+    yield text[start:]
+
+
+def deletion_notifications(messages):
+    if len(messages) == 1:
+        yield from Change('deleted', messages[0]).notifications()
+        return
+    username = messages[0].username
+    heading = 'Сообщения удалены:'
+    if username and all(message.username == username for message in messages):
+        heading = f'@{username} удалил сообщения:'
+    heading = f'<b>{heading}</b>\n'
+    quotes = []
+    width = 0
+    for message in messages:
+        for part in text_parts(message.text):
+            part_width = len(part.encode('utf-16-le')) // 2
+            if quotes and (width + 2 + part_width > _QUOTE_LIMIT or len(quotes) == _MAX_DELETION_QUOTES):
+                yield Notification(heading + '\n\n'.join(quotes))
+                quotes = []
+                width = 0
+            width += part_width + (2 if quotes else 0)
+            quotes.append(blockquote(part))
+    yield Notification(heading + '\n\n'.join(quotes))
 
 
 def positive_id(value):
@@ -131,7 +168,7 @@ class SpyBot:
         self.connection: tuple[str, bool] | None = self._user_connection(connection_data)
         self.last_change: tuple[int, float] | None = None
         self.messages: OrderedDict[tuple[int, int], CachedText] = OrderedDict()
-        self.pending: OrderedDict[int, tuple[float, deque[Change]]] = OrderedDict()
+        self.pending: OrderedDict[int, tuple[float, deque[Notification]]] = OrderedDict()
         self.processed: deque[int] = deque(maxlen=512)
         self.lock = asyncio.Lock()
 
@@ -183,26 +220,25 @@ class SpyBot:
                 trace('duplicate')
                 return
             if update_id not in self.pending:
-                changes = await self._record(update, update_id, now, trace)
-                if changes:
-                    self.pending[update_id] = (now, deque(changes))
+                notifications = await self._record(update, update_id, now, trace)
+                if notifications:
+                    self.pending[update_id] = (now, deque(notifications))
                     if len(self.pending) > _PENDING_LIMIT:
                         self.pending.popitem(last=False)
             delivery = self.pending.get(update_id)
             if delivery is not None:
-                _, changes = delivery
-                while changes:
-                    change = changes[0]
-                    if change.media is not None:
-                        await self.telegram.send_media(change.media.kind, self.user_id,
-                                                       change.media.file_id, change.media_caption(),
+                _, notifications = delivery
+                while notifications:
+                    notification = notifications[0]
+                    if notification.media is not None:
+                        await self.telegram.send_media(notification.media.kind, self.user_id,
+                                                       notification.media.file_id, notification.text,
                                                        retries=3)
                     else:
-                        for text in change.notifications():
-                            await self.telegram.call(
-                                'sendMessage', chat_id=self.user_id, text=text, parse_mode='HTML',
-                                link_preview_options={'is_disabled': True})
-                    changes.popleft()
+                        await self.telegram.call(
+                            'sendMessage', chat_id=self.user_id, text=notification.text, parse_mode='HTML',
+                            link_preview_options={'is_disabled': True})
+                    notifications.popleft()
                 del self.pending[update_id]
                 trace('delivered')
             self.processed.append(update_id)
@@ -234,16 +270,19 @@ class SpyBot:
             ids = data.get('message_ids')
             if not isinstance(ids, list):
                 return []
-            changes = []
+            messages = []
             for message_id in filter(positive_id, ids):
                 key = (chat_id, message_id)
                 previous = self.messages.get(key)
                 if previous and previous.update_id < update_id:
                     del self.messages[key]
-                    changes.append(Change('deleted', previous.content))
-            if not changes:
+                    messages.append(previous.content)
+            if len(ids) > 1:
+                trace(f'deletion_texts_{len(messages)}_of_{len(ids)}')
+            if not messages:
                 trace('original_missing')
-            return changes
+                return []
+            return list(deletion_notifications(messages))
 
         message_id = data.get('message_id')
         if not positive_id(message_id):
@@ -290,7 +329,7 @@ class SpyBot:
             self.messages.pop(key, None)
             if not text.strip() and media is None:
                 return []
-            return [Change('temporary', MessageText(text.strip(), username), media=media)]
+            return list(Change('temporary', MessageText(text.strip(), username), media=media).notifications())
 
         if sent_by_user and reply_media is not None:
             quoted = reply.get('from')
@@ -300,7 +339,7 @@ class SpyBot:
             if not text.strip() and isinstance(data.get('text'), str):
                 text = data['text']
             self.messages.pop(key, None)
-            return [Change('temporary', MessageText(text.strip(), name), media=reply_media)]
+            return list(Change('temporary', MessageText(text.strip(), name), media=reply_media).notifications())
 
         if temporary or protected_reply:
             self.messages.pop(key, None)
@@ -320,6 +359,6 @@ class SpyBot:
             self.messages.popitem(last=False)
         if kind == 'edited_business_message' and (previous is None or previous.content.text != text):
             old = previous.content.text if previous is not None else None
-            return [Change('edited', content, previous_text=old)]
+            return list(Change('edited', content, previous_text=old).notifications())
         trace('cached')
         return []

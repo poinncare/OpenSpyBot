@@ -275,19 +275,40 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             '@sender_two удалил сообщение:\nВторой чат', '@sender_one удалил сообщение:\nПервый чат',
         ])
 
-    async def test_partial_batch_retry_delivers_remaining_text_once(self):
+    async def test_bulk_deletion_sends_all_saved_texts_in_one_notification(self):
         await self.start_app(str(PEER))
-        await self.webhook(message(1, message_id=501, text='Один'))
-        await self.webhook(message(2, message_id=502, text='Два'))
+        await self.webhook(message(1, message_id=501, text='Первый <текст>'))
+        await self.webhook(message(2, message_id=502, text='Второй & третий'))
+        await self.webhook(message(3, message_id=503, text='Последний'))
+        event = deleted(4, 502, 501, 503, 502)
+        await self.webhook(event)
+        await self.webhook(event)
+
+        self.assertEqual([(post['chat_id'], post['text']) for post in self.posts()], [
+            (USER, '<b>@sender_one удалил сообщения:</b>\n'
+                   '<blockquote>Второй &amp; третий</blockquote>\n\n'
+                   '<blockquote>Первый &lt;текст&gt;</blockquote>\n\n'
+                   '<blockquote>Последний</blockquote>'),
+        ])
+
+    async def test_long_bulk_deletion_retry_sends_only_the_remaining_part(self):
+        await self.start_app(str(PEER))
+        long_text = '🌍' * 2300
+        await self.webhook(message(1, message_id=501, text=long_text))
+        await self.webhook(message(2, message_id=502, text='Последний <текст>'))
         event = deleted(3, 501, 502)
         self.send_errors.extend([0, 429])
         with self.assertLogs('open_spy_bot.__main__', level='WARNING'):
             await self.webhook(event, status=503)
         await asyncio.gather(self.webhook(event), self.webhook(event))
-        self.assertEqual([plain(p['text']) for p in self.posts()], [
-            '@sender_one удалил сообщение:\nОдин', '@sender_one удалил сообщение:\nДва',
-            '@sender_one удалил сообщение:\nДва',
-        ])
+
+        self.assertEqual(len(self.posts()), 3)
+        first, failed, retried = [p['text'] for p in self.posts()]
+        self.assertEqual(failed, retried)
+        self.assertTrue(all(len(plain(part).encode('utf-16-le')) // 2 <= 4096 for part in (first, retried)))
+        quotes = re.findall(r'<blockquote>(.*?)</blockquote>', first + retried, re.S)
+        self.assertEqual(html.unescape(''.join(quotes[:-1])), long_text)
+        self.assertEqual(html.unescape(quotes[-1]), 'Последний <текст>')
 
     async def test_long_text_is_delivered_in_full_within_telegram_message_limit(self):
         await self.start_app(str(PEER))
