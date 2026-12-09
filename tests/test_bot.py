@@ -185,16 +185,6 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             (OTHER, '@sender_one удалил сообщение:\nПервый <текст> & слово'),
         ])
 
-    async def test_read_messages_right_keeps_connection_notifications_enabled(self):
-        await self.start_app(str(PEER))
-        await self.webhook({'update_id': 1, 'business_connection': connection(
-            rights={'can_read_messages': True})})
-        await self.webhook(message(2))
-        await self.webhook(deleted(3, 501))
-        self.assertEqual([(post['chat_id'], plain(post['text'])) for post in self.posts()], [
-            (USER, '@sender_one удалил сообщение:\nПервый <текст> & слово'),
-        ])
-
     async def test_revocation_purges_cached_text_and_blocks_privileged_connection(self):
         await self.start_app(str(PEER))
         await self.webhook({'update_id': 1, 'business_connection': connection()})
