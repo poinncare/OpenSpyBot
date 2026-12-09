@@ -123,19 +123,19 @@ def message_media(data):
 
 
 class SpyBot:
-    def __init__(self, user_id, chat_ids, excluded_chat_ids, telegram, *, connection_data=None):
+    def __init__(self, user_id, chat_ids, excluded_chat_ids, telegram, *, connection_data=None, trace=None):
         self.user_id = user_id
         self.chat_ids = chat_ids
         self.excluded_chat_ids = excluded_chat_ids
         self.telegram = telegram
-        self.connection: tuple[str, bool] | None = self._user_connection(connection_data)
+        self.connection: tuple[str, bool] | None = self._user_connection(connection_data, trace)
         self.last_change: tuple[int, float] | None = None
         self.messages: OrderedDict[tuple[int, int], CachedText] = OrderedDict()
         self.pending: OrderedDict[int, tuple[float, deque[Change]]] = OrderedDict()
         self.processed: deque[int] = deque(maxlen=512)
         self.lock = asyncio.Lock()
 
-    def _user_connection(self, data):
+    def _user_connection(self, data, trace):
         if not isinstance(data, dict):
             return None
         user = data.get('user')
@@ -146,6 +146,18 @@ class SpyBot:
         rights = data.get('rights', {})
         allowed = (data.get('is_enabled') is True and isinstance(rights, dict)
                    and all(value is False for value in rights.values()))
+        if not allowed and trace is not None:
+            if data.get('is_enabled') is not True:
+                trace('connection_disabled')
+            elif not isinstance(rights, dict):
+                trace('invalid_rights')
+            else:
+                for name in ('can_read_messages', 'can_reply'):
+                    if rights.get(name, False) is not False:
+                        trace(name + '_enabled')
+                if any(value is not False for name, value in rights.items()
+                       if name not in ('can_read_messages', 'can_reply')):
+                    trace('other_rights_enabled')
         return connection_id, allowed
 
     def _expire(self, now):
@@ -159,7 +171,7 @@ class SpyBot:
         if positive_id(update_id):
             self.pending.pop(update_id, None)
 
-    async def update(self, update):
+    async def update(self, update, trace):
         update_id = update.get('update_id')
         if not positive_id(update_id):
             return
@@ -168,9 +180,10 @@ class SpyBot:
             self._expire(now)
             # Telegram can choose a new sequence after a week without updates.
             if self.last_change and update_id <= self.last_change[0] and now - self.last_change[1] < _RETENTION:
+                trace('before_connection_change')
                 return
             if 'business_connection' in update:
-                connection = self._user_connection(update['business_connection'])
+                connection = self._user_connection(update['business_connection'], trace)
                 if connection is not None:
                     if self.connection != connection:
                         self.messages.clear()
@@ -178,11 +191,13 @@ class SpyBot:
                         self.processed.clear()
                     self.connection = connection
                     self.last_change = (update_id, now)
+                    trace('connection_allowed' if connection[1] else 'connection_rejected')
                 return
             if update_id in self.processed:
+                trace('duplicate')
                 return
             if update_id not in self.pending:
-                changes = await self._record(update, update_id, now)
+                changes = await self._record(update, update_id, now, trace)
                 if changes:
                     self.pending[update_id] = (now, deque(changes))
                     if len(self.pending) > _PENDING_LIMIT:
@@ -203,20 +218,24 @@ class SpyBot:
                                 link_preview_options={'is_disabled': True})
                     changes.popleft()
                 del self.pending[update_id]
+                trace('delivered')
             self.processed.append(update_id)
 
-    async def _record(self, update, update_id, now):
+    async def _record(self, update, update_id, now, trace):
         kind = next((kind for kind in _EVENT_TYPES if kind in update), None)
         data = update.get(kind)
         if not isinstance(data, dict):
             return []
         chat = data.get('chat')
         if not isinstance(chat, dict) or chat.get('type') != 'private':
+            trace('non_private_chat')
             return []
         chat_id = chat.get('id')
         if not positive_id(chat_id) or chat_id in self.excluded_chat_ids:
+            trace('chat_filtered')
             return []
         if self.chat_ids is not None and chat_id not in self.chat_ids:
+            trace('chat_filtered')
             return []
         connection_id = data.get('business_connection_id')
         if not isinstance(connection_id, str) or not connection_id:
@@ -224,6 +243,7 @@ class SpyBot:
 
         if kind == 'deleted_business_messages':
             if self.connection != (connection_id, True):
+                trace('connection_rejected')
                 return []
             ids = data.get('message_ids')
             if not isinstance(ids, list):
@@ -235,6 +255,8 @@ class SpyBot:
                 if previous and previous.update_id < update_id:
                     del self.messages[key]
                     changes.append(Change('deleted', previous.content))
+            if not changes:
+                trace('original_missing')
             return changes
 
         message_id = data.get('message_id')
@@ -246,16 +268,18 @@ class SpyBot:
             return []
         sender = data.get('from')
         if not isinstance(sender, dict) or sender.get('is_bot') is not False:
+            trace('sender_filtered')
             if self.connection == (connection_id, True):
                 self.messages.pop(key, None)
             return []
 
         if self.connection is None:
             current = await self.telegram.call('getBusinessConnection', business_connection_id=connection_id)
-            connection = self._user_connection(current)
+            connection = self._user_connection(current, trace)
             if connection is not None and connection[0] == connection_id:
                 self.connection = connection
         if self.connection != (connection_id, True):
+            trace('connection_rejected')
             return []
 
         username = sender.get('username')
@@ -300,6 +324,7 @@ class SpyBot:
         if (sent_by_user
                 or not isinstance(text, str) or not text.strip() or len(text) > 4096):
             self.messages.pop(key, None)
+            trace('text_not_cached')
             return []
 
         content = MessageText(text, username)
@@ -310,4 +335,5 @@ class SpyBot:
         if kind == 'edited_business_message' and (previous is None or previous.content.text != text):
             old = previous.content.text if previous is not None else None
             return [Change('edited', content, previous_text=old)]
+        trace('cached')
         return []

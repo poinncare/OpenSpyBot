@@ -50,7 +50,7 @@ def plain(text):
 
 
 class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
-    async def start_app(self, chat_ids='', *, polling=False, user_id=USER):
+    async def start_app(self, chat_ids='', *, polling=False, user_id=USER, **options):
         self.requests = []
         self.connections = {'test-connection': connection(user_id=user_id)}
         self.send_errors = []
@@ -58,7 +58,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.poll_advanced = asyncio.Event()
         app = create_app('mock-token', '' if polling else 'https://example.test', SECRET,
                          chat_ids=parse_chat_ids(chat_ids), excluded_chat_ids={EXCLUDED},
-                         transport=httpx.MockTransport(self.telegram))
+                         transport=httpx.MockTransport(self.telegram), **options)
         await self.enterAsyncContext(app.router.lifespan_context(app))
         self.client = await self.enterAsyncContext(httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url='https://example.test'))
@@ -184,6 +184,35 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             (USER, '@sender_one удалил сообщение:\nПервый <текст> & слово'),
             (OTHER, '@sender_one удалил сообщение:\nПервый <текст> & слово'),
         ])
+
+    async def test_business_trace_reports_where_a_deletion_stopped_without_private_data(self):
+        await self.start_app('all', business_trace_until=4102444800)
+        self.connections['other-connection'] = connection('other-connection', user_id=OTHER)
+        with self.assertLogs('open_spy_bot.bot', level='INFO') as logs:
+            await self.webhook(message(1, text='private-test-text'))
+            await self.webhook(deleted(2, 501))
+            await self.webhook(deleted(3, 501, connection_id='other-connection'))
+
+        entries = [record.getMessage().split() for record in logs.records]
+        self.assertEqual([entry[-1] for entry in entries], [
+            'received', 'cached', 'received', 'delivered', 'received', 'original_missing',
+        ])
+        self.assertTrue(all(entry[2] == entries[0][2] for entry in entries[:4]))
+        self.assertEqual(entries[4][2], entries[5][2])
+        self.assertNotEqual(entries[0][2], entries[4][2])
+        for entry in entries:
+            self.assertEqual(len(entry), 5)
+            self.assertRegex(entry[2], r'^[a-f0-9]{16}$')
+        for private in ('private-test-text', 'sender_one', 'test-connection', 'other-connection'):
+            self.assertFalse(any(private in entry.getMessage() for entry in logs.records))
+        self.assertEqual([post['chat_id'] for post in self.posts()], [USER])
+
+    async def test_expired_business_trace_is_silent(self):
+        await self.start_app('all', business_trace_until=1)
+        with self.assertNoLogs('open_spy_bot.bot', level='INFO'):
+            await self.webhook(message(1))
+            await self.webhook(deleted(2, 501))
+        self.assertEqual([post['chat_id'] for post in self.posts()], [USER])
 
     async def test_revocation_purges_cached_text_and_blocks_privileged_connection(self):
         await self.start_app(str(PEER))

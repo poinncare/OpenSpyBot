@@ -1,7 +1,11 @@
 import asyncio
 import logging
+from functools import partial
+from hashlib import blake2s
 from html import escape
 from pathlib import Path
+from secrets import token_bytes
+from time import time
 
 from .spy_bot import BUSINESS_UPDATES, SpyBot, positive_id
 from .telegram import TelegramError
@@ -42,7 +46,7 @@ WELCOME_BUTTONS = {'inline_keyboard': [
 
 
 class Bot:
-    def __init__(self, username, telegram, chat_ids, excluded_chat_ids):
+    def __init__(self, username, telegram, chat_ids, excluded_chat_ids, *, business_trace_until=0):
         self.username = username
         self.telegram = telegram
         self.chat_ids = chat_ids
@@ -51,6 +55,10 @@ class Bot:
         self.spies = {}
         self.connection_lock = asyncio.Lock()
         self.allowed_updates = (*UPDATES, *BUSINESS_UPDATES) if self.notifications_enabled else UPDATES
+        self.business_trace_until = business_trace_until
+        self.trace_key = token_bytes(16)
+        if time() < business_trace_until:
+            log.info('Business trace enabled until Unix timestamp %d', business_trace_until)
 
     @staticmethod
     def private_user(sender, chat):
@@ -75,21 +83,23 @@ class Bot:
         media[0].update(caption=DEMO_TEXT, parse_mode='HTML')
         await self.telegram.call('sendMediaGroup', chat_id=chat_id, files=files, media=media)
 
-    async def _spy_for(self, update):
+    def _trace_business(self, kind, connection_id, outcome):
+        if time() >= self.business_trace_until:
+            return
+        tag = '-'
+        if isinstance(connection_id, str) and connection_id:
+            tag = blake2s(connection_id.encode('utf-8', errors='surrogatepass'),
+                          key=self.trace_key, digest_size=8).hexdigest()
+        log.info('Business trace %s %s %s', tag, kind, outcome)
+
+    async def _spy_for(self, kind, data, connection_id, trace):
         if not self.notifications_enabled:
             return None
-        data = update.get('business_connection')
-        if isinstance(data, dict):
-            connection_id = data.get('id')
+        if kind == 'business_connection' and isinstance(data, dict):
             user = data.get('user')
             user_id = user.get('id') if isinstance(user, dict) else None
             connection = data
         else:
-            kind = next((kind for kind in BUSINESS_UPDATES if kind != 'business_connection' and kind in update), None)
-            event = update.get(kind) if kind else None
-            connection_id = event.get('business_connection_id') if isinstance(event, dict) else None
-            user_id = None
-            connection = None
             if not isinstance(connection_id, str) or not connection_id:
                 return None
             async with self.connection_lock:
@@ -110,18 +120,30 @@ class Bot:
             if existing is not None:
                 return existing if existing.user_id == user_id else None
             spy = SpyBot(user_id, self.chat_ids, self.excluded_chat_ids, self.telegram,
-                         connection_data=connection)
+                         connection_data=connection, trace=trace if kind != 'business_connection' else None)
             self.spies[connection_id] = spy
             return spy
 
     async def update(self, update):
-        if any(kind in update for kind in BUSINESS_UPDATES):
-            spy = await self._spy_for(update)
+        kind = next((kind for kind in BUSINESS_UPDATES if kind in update), None)
+        if kind is not None:
+            event = update[kind]
+            id_field = 'id' if kind == 'business_connection' else 'business_connection_id'
+            connection_id = event.get(id_field) if isinstance(event, dict) else None
+            trace = partial(self._trace_business, kind, connection_id)
+            trace('received')
+            try:
+                spy = await self._spy_for(kind, event, connection_id, trace)
+            except TelegramError as exc:
+                trace(f'connection_lookup_error_{exc.code}')
+                raise
             if spy is None:
+                trace('connection_unresolved')
                 return
             try:
-                await spy.update(update)
+                await spy.update(update, trace)
             except TelegramError as exc:
+                trace(f'delivery_error_{exc.code}')
                 if not 400 <= exc.code < 500 or exc.code == 429:
                     raise
                 spy.discard_delivery(update.get('update_id'))

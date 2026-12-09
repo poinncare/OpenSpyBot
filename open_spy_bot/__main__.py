@@ -38,7 +38,7 @@ async def poll(bot):
 
 
 def create_app(token, public_url='', secret='', *,
-               chat_ids=None, excluded_chat_ids=frozenset(), transport=None):
+               chat_ids=None, excluded_chat_ids=frozenset(), transport=None, business_trace_until=0):
     if not token:
         raise ValueError('Set BOT_TOKEN')
     if public_url:
@@ -54,7 +54,8 @@ def create_app(token, public_url='', secret='', *,
         async with httpx.AsyncClient(timeout=35, transport=transport, trust_env=False) as http:
             telegram = Telegram(token, http)
             identity = await telegram.call('getMe')
-            bot = Bot(identity['username'], telegram, chat_ids, excluded_chat_ids)
+            bot = Bot(identity['username'], telegram, chat_ids, excluded_chat_ids,
+                      business_trace_until=business_trace_until)
             app.state.bot = bot
             if public_url:
                 delivery = {'max_connections': 1} if bot.notifications_enabled else {}
@@ -123,10 +124,15 @@ def main():
     public_url = os.getenv('WEBHOOK_BASE_URL', '').rstrip('/')
     excluded = frozenset(int(peer) for peer in os.getenv('TELEGRAM_EXCLUDED_CHAT_IDS', '').split(',')
                          if peer.strip())
+    try:
+        trace_until = int(os.getenv('SPY_BOT_TRACE_UNTIL', '0'))
+    except ValueError:
+        log.warning('SPY_BOT_TRACE_UNTIL must be a Unix timestamp')
+        trace_until = 0
     app = create_app(os.getenv('BOT_TOKEN', ''), public_url=public_url,
                      secret=os.getenv('WEBHOOK_SECRET', ''),
                      chat_ids=parse_chat_ids(os.getenv('SPY_BOT_CHAT_IDS', 'all')),
-                     excluded_chat_ids=excluded)
+                     excluded_chat_ids=excluded, business_trace_until=trace_until)
     uvicorn.run(app, host='0.0.0.0' if public_url else '127.0.0.1', port=int(os.getenv('PORT', '8000')),
                 access_log=False)
 
