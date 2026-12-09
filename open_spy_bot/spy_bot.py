@@ -123,19 +123,19 @@ def message_media(data):
 
 
 class SpyBot:
-    def __init__(self, user_id, chat_ids, excluded_chat_ids, telegram, *, connection_data=None, trace=None):
+    def __init__(self, user_id, chat_ids, excluded_chat_ids, telegram, *, connection_data=None):
         self.user_id = user_id
         self.chat_ids = chat_ids
         self.excluded_chat_ids = excluded_chat_ids
         self.telegram = telegram
-        self.connection: tuple[str, bool] | None = self._user_connection(connection_data, trace)
+        self.connection: tuple[str, bool] | None = self._user_connection(connection_data)
         self.last_change: tuple[int, float] | None = None
         self.messages: OrderedDict[tuple[int, int], CachedText] = OrderedDict()
         self.pending: OrderedDict[int, tuple[float, deque[Change]]] = OrderedDict()
         self.processed: deque[int] = deque(maxlen=512)
         self.lock = asyncio.Lock()
 
-    def _user_connection(self, data, trace):
+    def _user_connection(self, data):
         if not isinstance(data, dict):
             return None
         user = data.get('user')
@@ -143,22 +143,8 @@ class SpyBot:
         if (not isinstance(user, dict) or user.get('id') != self.user_id
                 or not isinstance(connection_id, str) or not connection_id):
             return None
-        rights = data.get('rights', {})
-        allowed = (data.get('is_enabled') is True and isinstance(rights, dict)
-                   and all(value is False for value in rights.values()))
-        if not allowed and trace is not None:
-            if data.get('is_enabled') is not True:
-                trace('connection_disabled')
-            elif not isinstance(rights, dict):
-                trace('invalid_rights')
-            else:
-                for name in ('can_read_messages', 'can_reply'):
-                    if rights.get(name, False) is not False:
-                        trace(name + '_enabled')
-                if any(value is not False for name, value in rights.items()
-                       if name not in ('can_read_messages', 'can_reply')):
-                    trace('other_rights_enabled')
-        return connection_id, allowed
+        # Notifications are sent in the bot's own chat and use no delegated rights.
+        return connection_id, data.get('is_enabled') is True
 
     def _expire(self, now):
         cutoff = now - _RETENTION
@@ -183,7 +169,7 @@ class SpyBot:
                 trace('before_connection_change')
                 return
             if 'business_connection' in update:
-                connection = self._user_connection(update['business_connection'], trace)
+                connection = self._user_connection(update['business_connection'])
                 if connection is not None:
                     if self.connection != connection:
                         self.messages.clear()
@@ -275,7 +261,7 @@ class SpyBot:
 
         if self.connection is None:
             current = await self.telegram.call('getBusinessConnection', business_connection_id=connection_id)
-            connection = self._user_connection(current, trace)
+            connection = self._user_connection(current)
             if connection is not None and connection[0] == connection_id:
                 self.connection = connection
         if self.connection != (connection_id, True):

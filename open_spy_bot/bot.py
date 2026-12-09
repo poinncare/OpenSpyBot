@@ -92,7 +92,7 @@ class Bot:
                           key=self.trace_key, digest_size=8).hexdigest()
         log.info('Business trace %s %s %s', tag, kind, outcome)
 
-    async def _spy_for(self, kind, data, connection_id, trace):
+    async def _spy_for(self, kind, data, connection_id):
         if not self.notifications_enabled:
             return None
         if kind == 'business_connection' and isinstance(data, dict):
@@ -120,7 +120,7 @@ class Bot:
             if existing is not None:
                 return existing if existing.user_id == user_id else None
             spy = SpyBot(user_id, self.chat_ids, self.excluded_chat_ids, self.telegram,
-                         connection_data=connection, trace=trace if kind != 'business_connection' else None)
+                         connection_data=connection)
             self.spies[connection_id] = spy
             return spy
 
@@ -133,7 +133,7 @@ class Bot:
             trace = partial(self._trace_business, kind, connection_id)
             trace('received')
             try:
-                spy = await self._spy_for(kind, event, connection_id, trace)
+                spy = await self._spy_for(kind, event, connection_id)
             except TelegramError as exc:
                 trace(f'connection_lookup_error_{exc.code}')
                 raise

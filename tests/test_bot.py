@@ -185,6 +185,34 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             (OTHER, '@sender_one удалил сообщение:\nПервый <текст> & слово'),
         ])
 
+    async def test_connected_accounts_with_different_rights_receive_their_own_deletion_alerts(self):
+        await self.start_app('all')
+        other_connection = 'other-connection'
+        self.connections[other_connection] = connection(other_connection, user_id=OTHER, rights={
+            'can_read_messages': True, 'can_reply': True, 'can_delete_all_messages': True,
+        })
+        admin = {'id': USER, 'is_bot': False, 'first_name': 'Admin', 'username': 'admin_user'}
+        tester = {'id': OTHER, 'is_bot': False, 'first_name': 'Tester', 'username': 'test_user'}
+
+        await self.webhook(message(1, chat_id=USER, connection_id=other_connection,
+                                   text='Первое сообщение', **{'from': admin}))
+        await self.webhook(message(2, chat_id=OTHER, text='Первое сообщение', **{'from': admin}))
+        await self.webhook(deleted(3, 501, chat_id=OTHER))
+        await self.webhook(deleted(4, 501, chat_id=USER, connection_id=other_connection))
+
+        await self.webhook(message(5, chat_id=OTHER, text='Ответ', **{'from': tester}))
+        await self.webhook(message(6, chat_id=USER, connection_id=other_connection,
+                                   text='Ответ', **{'from': tester}))
+        await self.webhook(deleted(7, 501, chat_id=USER, connection_id=other_connection))
+        await self.webhook(deleted(8, 501, chat_id=OTHER))
+
+        self.assertEqual([(post['chat_id'], plain(post['text'])) for post in self.posts()], [
+            (OTHER, '@admin_user удалил сообщение:\nПервое сообщение'),
+            (USER, '@test_user удалил сообщение:\nОтвет'),
+        ])
+        for post in self.posts():
+            self.assertNotIn('business_connection_id', post)
+
     async def test_business_trace_reports_where_a_deletion_stopped_without_private_data(self):
         await self.start_app('all', business_trace_until=4102444800)
         self.connections['other-connection'] = connection('other-connection', user_id=OTHER)
@@ -214,18 +242,16 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await self.webhook(deleted(2, 501))
         self.assertEqual([post['chat_id'] for post in self.posts()], [USER])
 
-    async def test_revocation_purges_cached_text_and_blocks_privileged_connection(self):
+    async def test_revocation_purges_cached_text_and_rejects_late_events(self):
         await self.start_app(str(PEER))
         await self.webhook({'update_id': 1, 'business_connection': connection()})
         await self.webhook(message(2))
         await self.webhook({'update_id': 3, 'business_connection': connection(enabled=False)})
         await self.webhook({'update_id': 1, 'business_connection': connection()})
         await self.webhook(deleted(4, 501))
-        await self.webhook({'update_id': 5, 'business_connection': connection('privileged', rights={
-            'can_transfer_stars': True})})
-        await self.webhook(message(6, edited=True, connection_id='privileged'))
-        await self.webhook({'update_id': 7, 'business_connection': connection('reconnected')})
-        await self.webhook(deleted(8, 501, connection_id='reconnected'))
+        await self.webhook(message(5, edited=True))
+        await self.webhook({'update_id': 6, 'business_connection': connection('reconnected')})
+        await self.webhook(deleted(7, 501, connection_id='reconnected'))
         self.assertFalse(self.posts())
 
     async def test_local_polling_keeps_new_messages_silent_and_reports_deletion(self):
