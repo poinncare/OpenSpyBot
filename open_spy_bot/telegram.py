@@ -1,5 +1,7 @@
 import asyncio
 import json
+from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 import httpx
 
@@ -13,6 +15,10 @@ class TelegramError(RuntimeError):
     def retryable(self):
         return self.code == 0 or self.code == 429 or self.code >= 500
 
+    @property
+    def file_unavailable(self):
+        return self.code in (400, 404, 413)
+
 
 MEDIA_METHODS = {
     'photo': ('sendPhoto', 'photo', True),
@@ -23,7 +29,27 @@ MEDIA_METHODS = {
     'video_note': ('sendVideoNote', 'video_note', False),
     'document': ('sendDocument', 'document', True),
     'sticker': ('sendSticker', 'sticker', False),
+    'live_photo': ('sendLivePhoto', 'live_photo', True),
 }
+_SPOILER_MEDIA = {'animation', 'live_photo', 'photo', 'video'}
+
+
+@dataclass(frozen=True)
+class Media:
+    kind: str
+    file_id: str
+    file_unique_id: str = ''
+    file_name: str = ''
+    still_id: str = ''
+    spoiler: bool = False
+
+    @property
+    def identity(self):
+        return self.kind, self.file_unique_id or self.file_id, self.still_id, self.spoiler
+
+    @property
+    def allows_caption(self):
+        return MEDIA_METHODS[self.kind][2]
 
 
 class Telegram:
@@ -48,38 +74,65 @@ class Telegram:
             raise TelegramError(method, data.get('error_code', response.status_code))
         return data.get('result')
 
-    async def download(self, file_id: str, retries: int = 1) -> bytes:
-        info = None
-        for attempt in range(max(retries, 1)):
+    async def download(self, file_id: str, retries: int) -> tuple[str, bytes]:
+        for attempt in range(retries):
             try:
                 info = await self.call('getFile', file_id=file_id)
-                break
-            except TelegramError:
-                if attempt + 1 >= max(retries, 1):
+                path = info.get('file_path') if isinstance(info, dict) else None
+                if not isinstance(path, str) or not path:
+                    raise TelegramError('getFile', 404)
+                response = await self.http.get(f'{self.file_url}/{path}')
+                if response.is_error:
+                    raise TelegramError('download', response.status_code)
+                return PurePosixPath(path).name, response.content
+            except (httpx.HTTPError, TelegramError) as exc:
+                if isinstance(exc, TelegramError) and exc.code == 429:
                     raise
+                if attempt + 1 == retries:
+                    if isinstance(exc, TelegramError):
+                        raise
+                    raise TelegramError('download') from None
                 await asyncio.sleep(0.4)
-        path = info.get('file_path') if isinstance(info, dict) else None
-        if not isinstance(path, str) or not path:
-            raise TelegramError('getFile')
-        try:
-            response = await self.http.get(f'{self.file_url}/{path}')
-            response.raise_for_status()
-        except httpx.HTTPError:
-            raise TelegramError('download') from None
-        return response.content
 
-    async def send_media(self, kind: str, chat_id, file_id: str, caption: str = '', retries: int = 1):
-        method, field, captioned = MEDIA_METHODS.get(kind, (None, None, False))
-        if method is None:
-            return
+    async def send_media(self, media: Media, chat_id, caption: str, *, temporary: bool):
+        method, field, _ = MEDIA_METHODS[media.kind]
         params = {'chat_id': chat_id}
-        if captioned and caption:
+        if caption:
             params.update(caption=caption, parse_mode='HTML')
+        if media.spoiler and media.kind in _SPOILER_MEDIA:
+            params['has_spoiler'] = True
+        references = {field: media.file_id}
+        if media.still_id:
+            references['photo'] = media.still_id
+
+        if not temporary:
+            try:
+                await self.call(method, **params, **references)
+                return
+            except TelegramError as exc:
+                if not exc.file_unavailable:
+                    raise
+
+        files = {}
         try:
-            content = await self.download(file_id, retries)
-        except TelegramError:
-            # Large files cannot be downloaded by bots, but a file_id can still be reused.
-            params[field] = file_id
-            await self.call(method, **params)
+            for attachment, file_id in references.items():
+                name, content = await self.download(file_id, retries=3 if temporary else 1)
+                if attachment == field and media.file_name:
+                    name = media.file_name
+                files[attachment] = (name, content)
+        except TelegramError as download_error:
+            if not temporary or download_error.code == 429:
+                raise
+            try:
+                await self.call(method, **params, **references)
+            except TelegramError as send_error:
+                if send_error.file_unavailable and download_error.retryable:
+                    raise download_error from None
+                raise
             return
-        await self.call(method, files={field: ('file', content)}, **params)
+        try:
+            await self.call(method, files=files, **params)
+        except TelegramError as exc:
+            if not temporary or not exc.file_unavailable:
+                raise
+            await self.call(method, **params, **references)

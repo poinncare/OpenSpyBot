@@ -1,53 +1,45 @@
 import asyncio
-import re
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from html import escape
+from itertools import groupby
 from time import monotonic
+
+from .message_content import MessageContent, message_content, username_from
+from .telegram import Media, TelegramError
 
 _EVENT_TYPES = ('business_message', 'edited_business_message', 'deleted_business_messages')
 BUSINESS_UPDATES = ('business_connection', *_EVENT_TYPES)
-_USERNAME = re.compile(r'[a-zA-Z0-9_]{1,32}')
 _RETENTION = 24 * 60 * 60
 _CACHE_LIMIT = 2000
 _PENDING_LIMIT = 20
 _QUOTE_LIMIT = 4000  # Leave room for the heading and labels in Telegram's text limit.
 _MAX_DELETION_QUOTES = 99  # Telegram allows 100 entities, including the bold heading.
 _CAPTION_LIMIT = 1024
-_MEDIA_FIELDS = ('video', 'animation', 'audio', 'voice', 'video_note', 'document', 'sticker')
+_UNAVAILABLE = 'Вложение недоступно в Telegram.'
+_TRY_REPLY = 'Ответьте на исходное сообщение, чтобы попробовать сохранить вложение.'
 
 
 @dataclass(frozen=True)
-class MessageText:
-    text: str
-    username: str
-
-
-@dataclass(frozen=True)
-class CachedText:
-    content: MessageText
+class CachedMessage:
+    content: MessageContent
     update_id: int
     saved_at: float
-
-
-@dataclass(frozen=True)
-class Media:
-    kind: str
-    file_id: str
 
 
 @dataclass(frozen=True)
 class Notification:
     text: str
     media: Media | None = None
+    fallback: str = ''
+    temporary: bool = False
 
 
 @dataclass(frozen=True)
 class Change:
     kind: str
-    content: MessageText
+    content: MessageContent
     previous_text: str | None = None
-    media: Media | None = None
 
     def heading(self):
         name = self.content.username
@@ -60,19 +52,37 @@ class Change:
         return 'Сообщение изменено:' if edited else 'Сообщение удалено:'
 
     def notifications(self):
-        if self.media is not None:
-            yield Notification(self.media_caption(), self.media)
+        if self.kind == 'edited':
+            yield from self.edit_notifications()
+            if self.content.media:
+                yield Notification('', self.content.media, _UNAVAILABLE)
             return
-        edited = self.kind == 'edited'
+
         heading = f'<b>{self.heading()}</b>'
+        media = self.content.media
         text = self.content.text
-        if not edited:
-            for quote in quote_parts(text):
+        temporary = self.kind == 'temporary'
+        if not media:
+            for quote in quote_parts(self.content.description):
                 yield Notification(f'{heading}\n{quote}')
             return
 
+        unavailable = f'{_UNAVAILABLE}\n{_TRY_REPLY}' if temporary else _UNAVAILABLE
+        caption_width = utf16_length(self.heading()) + 1 + utf16_length(text)
+        if media.allows_caption and caption_width <= _CAPTION_LIMIT:
+            caption = f'{heading}\n{escape(text)}' if text else heading
+            fallback = f'{heading}\n{blockquote(self.content.description)}\n{unavailable}'
+            yield Notification(caption, media, fallback, temporary)
+            return
+        for quote in quote_parts(self.content.description):
+            yield Notification(f'{heading}\n{quote}')
+        yield Notification('', media, unavailable, temporary)
+
+    def edit_notifications(self):
+        heading = f'<b>{self.heading()}</b>'
+        text = self.content.description
         old = self.previous_text
-        if old is not None and len((old + text).encode('utf-16-le')) // 2 <= _QUOTE_LIMIT:
+        if old is not None and utf16_length(old + text) <= _QUOTE_LIMIT:
             yield Notification(f'{heading}\n<b>Old:</b>\n{blockquote(old)}\n<b>New:</b>\n{blockquote(text)}')
             return
         if old is not None:
@@ -81,21 +91,9 @@ class Change:
         for quote in quote_parts(text):
             yield Notification(f'{heading}\n<b>New:</b>\n{quote}')
 
-    def media_caption(self):
-        heading = f'<b>{escape(self.heading())}</b>'
-        text = self.content.text.strip()
-        if not text:
-            return heading
-        return f'{heading}\n{escape(clip(text, _CAPTION_LIMIT - len(heading) - 1))}'
 
-
-def clip(text, limit):
-    width = 0
-    for index, char in enumerate(text):
-        width += 2 if ord(char) > 0xFFFF else 1
-        if width > max(limit, 0):
-            return text[:index] + ('…' if index else '')
-    return text
+def utf16_length(text):
+    return len(text.encode('utf-16-le')) // 2
 
 
 def blockquote(text):
@@ -118,6 +116,15 @@ def text_parts(text):
 
 
 def deletion_notifications(messages):
+    for has_media, group in groupby(messages, key=lambda message: message.media is not None):
+        if has_media:
+            for message in group:
+                yield from Change('deleted', message).notifications()
+        else:
+            yield from grouped_deletion_notifications(list(group))
+
+
+def grouped_deletion_notifications(messages):
     if len(messages) == 1:
         yield from Change('deleted', messages[0]).notifications()
         return
@@ -130,7 +137,7 @@ def deletion_notifications(messages):
     width = 0
     for message in messages:
         for part in text_parts(message.text):
-            part_width = len(part.encode('utf-16-le')) // 2
+            part_width = utf16_length(part)
             if quotes and (width + 2 + part_width > _QUOTE_LIMIT or len(quotes) == _MAX_DELETION_QUOTES):
                 yield Notification(heading + '\n\n'.join(quotes))
                 quotes = []
@@ -144,21 +151,6 @@ def positive_id(value):
     return type(value) is int and value > 0
 
 
-def message_media(data):
-    if not isinstance(data, dict):
-        return None
-    photo = data.get('photo')
-    if isinstance(photo, list):
-        sizes = [item for item in photo if isinstance(item, dict) and isinstance(item.get('file_id'), str)]
-        if sizes:
-            return Media('photo', sizes[-1]['file_id'])
-    for field in _MEDIA_FIELDS:
-        item = data.get(field)
-        if isinstance(item, dict) and isinstance(item.get('file_id'), str):
-            return Media(field, item['file_id'])
-    return None
-
-
 class SpyBot:
     def __init__(self, user_id, chat_ids, excluded_chat_ids, telegram, *, connection_data=None):
         self.user_id = user_id
@@ -167,7 +159,7 @@ class SpyBot:
         self.telegram = telegram
         self.connection: tuple[str, bool] | None = self._user_connection(connection_data)
         self.last_change: tuple[int, float] | None = None
-        self.messages: OrderedDict[tuple[int, int], CachedText] = OrderedDict()
+        self.messages: OrderedDict[tuple[int, int], CachedMessage] = OrderedDict()
         self.pending: OrderedDict[int, tuple[float, deque[Notification]]] = OrderedDict()
         self.processed: deque[int] = deque(maxlen=512)
         self.lock = asyncio.Lock()
@@ -231,9 +223,15 @@ class SpyBot:
                 while notifications:
                     notification = notifications[0]
                     if notification.media is not None:
-                        await self.telegram.send_media(notification.media.kind, self.user_id,
-                                                       notification.media.file_id, notification.text,
-                                                       retries=3)
+                        try:
+                            await self.telegram.send_media(notification.media, self.user_id, notification.text,
+                                                           temporary=notification.temporary)
+                        except TelegramError as exc:
+                            if not exc.file_unavailable:
+                                raise
+                            trace(f'attachment_unavailable_{exc.code}')
+                            notifications[0] = Notification(notification.fallback)
+                            continue
                     else:
                         await self.telegram.call(
                             'sendMessage', chat_id=self.user_id, text=notification.text, parse_mode='HTML',
@@ -278,7 +276,7 @@ class SpyBot:
                     del self.messages[key]
                     messages.append(previous.content)
             if len(ids) > 1:
-                trace(f'deletion_texts_{len(messages)}_of_{len(ids)}')
+                trace(f'deletion_messages_{len(messages)}_of_{len(ids)}')
             if not messages:
                 trace('original_missing')
                 return []
@@ -307,58 +305,38 @@ class SpyBot:
             trace('connection_rejected')
             return []
 
-        username = sender.get('username')
-        username = username if isinstance(username, str) and _USERNAME.fullmatch(username) else ''
-
-        reply = data.get('reply_to_message')
-        protected_reply = isinstance(reply, dict) and reply.get('has_protected_content') is True
-        reply_media = message_media(reply) if protected_reply else None
         sent_by_user = sender.get('id') == self.user_id
+        username = username_from(sender)
 
-        # Timed/view-once messages are marked as protected content by Telegram and are
-        # forwarded immediately, with a few download retries for their media.
-        temporary = data.get('has_protected_content') is True
-
-        # Temporary messages are forwarded immediately. The media of such a message can also
-        # be saved from a reply that quotes it, in case Telegram withholds it from the update.
-        if temporary and not sent_by_user:
-            media = message_media(data)
-            text = data.get('text') if isinstance(data.get('text'), str) else ''
-            if not text.strip() and isinstance(data.get('caption'), str):
-                text = data['caption']
+        if sent_by_user:
             self.messages.pop(key, None)
-            if not text.strip() and media is None:
-                return []
-            return list(Change('temporary', MessageText(text.strip(), username), media=media).notifications())
-
-        if sent_by_user and reply_media is not None:
-            quoted = reply.get('from')
-            name = quoted.get('username') if isinstance(quoted, dict) else None
-            name = name if isinstance(name, str) and _USERNAME.fullmatch(name) else ''
-            text = reply.get('caption') if isinstance(reply.get('caption'), str) else ''
-            if not text.strip() and isinstance(data.get('text'), str):
-                text = data['text']
-            self.messages.pop(key, None)
-            return list(Change('temporary', MessageText(text.strip(), name), media=reply_media).notifications())
-
-        if temporary or protected_reply:
-            self.messages.pop(key, None)
+            reply = data.get('reply_to_message')
+            if isinstance(reply, dict) and reply.get('has_protected_content') is True:
+                quoted = message_content(reply, username_from(reply.get('from')))
+                if quoted.media is not None:
+                    text = quoted.text or message_content(data, username).text
+                    return list(Change('temporary', MessageContent(text, quoted.username, quoted.media)).notifications())
             return []
 
-        text = data.get('text')
-        if (sent_by_user
-                or not isinstance(text, str) or not text.strip() or len(text) > 4096):
+        content = message_content(data, username)
+        # Widgets are always protected by Telegram, including when they do not expire.
+        if data.get('has_protected_content') is True and 'widget' not in data:
             self.messages.pop(key, None)
-            trace('text_not_cached')
+            if not content.text and content.media is None:
+                content = MessageContent(f'Telegram не передал содержимое сообщения.\n{_TRY_REPLY}', username)
+            return list(Change('temporary', content).notifications())
+
+        if not content.text and content.media is None:
+            self.messages.pop(key, None)
+            trace('content_not_cached')
             return []
 
-        content = MessageText(text, username)
-        self.messages[key] = CachedText(content, update_id, now)
+        self.messages[key] = CachedMessage(content, update_id, now)
         self.messages.move_to_end(key)
         if len(self.messages) > _CACHE_LIMIT:
             self.messages.popitem(last=False)
-        if kind == 'edited_business_message' and (previous is None or previous.content.text != text):
-            old = previous.content.text if previous is not None else None
+        if kind == 'edited_business_message' and (previous is None or not content.matches(previous.content)):
+            old = previous.content.description if previous is not None else None
             return list(Change('edited', content, previous_text=old).notifications())
         trace('cached')
         return []

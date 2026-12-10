@@ -16,6 +16,17 @@ OTHER = 100003
 EXCLUDED = 100004
 SECRET = 'test-webhook-secret-value-0123456789'
 EVENTS = {'business_connection', 'business_message', 'edited_business_message', 'deleted_business_messages'}
+MEDIA = (
+    ('photo', 'sendPhoto', [{'file_id': 'small'}, {'file_id': 'photo'}]),
+    ('video', 'sendVideo', {'file_id': 'video'}),
+    ('animation', 'sendAnimation', {'file_id': 'animation'}),
+    ('audio', 'sendAudio', {'file_id': 'audio'}),
+    ('voice', 'sendVoice', {'file_id': 'voice'}),
+    ('video_note', 'sendVideoNote', {'file_id': 'video_note'}),
+    ('document', 'sendDocument', {'file_id': 'document', 'file_name': 'report.pdf'}),
+    ('sticker', 'sendSticker', {'file_id': 'sticker', 'is_animated': True}),
+    ('live_photo', 'sendLivePhoto', {'file_id': 'live_photo', 'photo': [{'file_id': 'still'}]}),
+)
 
 
 def connection(connection_id='test-connection', user_id=USER, *, enabled=True, rights=None):
@@ -54,6 +65,8 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.connections = {'test-connection': connection(user_id=user_id)}
         self.send_errors = []
+        self.media_errors = {}
+        self.file_paths = {}
         self.downloads = []
         self.poll_advanced = asyncio.Event()
         app = create_app('mock-token', '' if polling else 'https://example.test', SECRET,
@@ -69,13 +82,16 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.downloads.append(request.url.path)
             return httpx.Response(200, content=b'file-bytes')
         method = request.url.path.rsplit('/', 1)[-1]
-        if method in ('sendPhoto', 'sendMediaGroup', 'sendVideo', 'sendAnimation', 'sendAudio',
-                      'sendVoice', 'sendVideoNote', 'sendDocument', 'sendSticker'):
-            self.requests.append((method, request.content))
+        multipart = request.headers.get('content-type', '').startswith('multipart/form-data')
+        params = request.content if multipart else json.loads(request.content)
+        self.requests.append((method, params))
+        if method in self.media_errors and self.media_errors[method]:
+            code = self.media_errors[method].pop(0)
+            if code:
+                return httpx.Response(code, json={'ok': False, 'error_code': code})
+        if method == 'sendMediaGroup' or method in {method for _, method, _ in MEDIA}:
             return httpx.Response(200, json={'ok': True, 'result': True})
 
-        params = json.loads(request.content)
-        self.requests.append((method, params))
         result = True
         if method == 'getMe':
             result = {'username': 'Example_Test_Bot'}
@@ -84,7 +100,10 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         elif method == 'getWebhookInfo':
             result = {'url': ''}
         elif method == 'getFile':
-            result = {'file_path': 'photos/file.jpg'}
+            path = self.file_paths.get(params['file_id'], 'photos/file.jpg')
+            if path is None:
+                return httpx.Response(400, json={'ok': False, 'error_code': 400})
+            result = {'file_path': path}
         elif method == 'getUpdates':
             if params['offset'] == 0:
                 result = [message(1), deleted(2, 501)]
@@ -429,3 +448,183 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
                                    **{'from': {'id': USER, 'is_bot': False, 'username': 'user_test'}}))
         self.assertFalse(self.posts())
         self.assertEqual(self.downloads, [])
+
+    async def test_deleted_attachments_are_delivered_in_their_original_types(self):
+        await self.start_app('all')
+        for index, (field, _, data) in enumerate(MEDIA, 1):
+            fields = {field: data}
+            if field == 'animation':
+                fields['document'] = {'file_id': 'animation-as-document'}
+            if field == 'live_photo':
+                fields['photo'] = [{'file_id': 'still'}]
+            if field not in ('sticker', 'video_note'):
+                fields['caption'] = 'Подпись <&>'
+            await self.webhook(message(index, text=None, message_id=index, **fields))
+        self.assertFalse([item for item in self.requests if item[0].startswith('send')])
+
+        event = deleted(20, *range(1, len(MEDIA) + 1))
+        await self.webhook(event)
+        await self.webhook(event)
+        sent = [(method, params) for method, params in self.requests if method.startswith('send')
+                and method != 'sendMessage']
+        self.assertEqual([method for method, _ in sent], [method for _, method, _ in MEDIA])
+        for (field, _, _), (_, params) in zip(MEDIA, sent):
+            self.assertEqual(params[field], field)
+            self.assertEqual(params['chat_id'], USER)
+            self.assertNotIn('business_connection_id', params)
+            if field in ('sticker', 'video_note'):
+                self.assertNotIn('caption', params)
+            else:
+                self.assertIn('Подпись &lt;&amp;&gt;', params['caption'])
+        self.assertEqual(sent[-1][1]['photo'], 'still')
+        self.assertEqual(len(self.posts()), 2)
+        self.assertEqual(self.downloads, [])
+
+    async def test_media_edits_report_caption_removal_and_file_replacement(self):
+        await self.start_app('all')
+        original = {'file_id': 'old', 'file_unique_id': 'original-video'}
+        await self.webhook(message(1, text=None, caption='Старая подпись', video=original))
+        await self.webhook(message(2, text=None, edited=True, video=original))
+        await self.webhook(message(3, text=None, edited=True,
+                                   video={'file_id': 'old-refreshed', 'file_unique_id': 'original-video'}))
+        await self.webhook(message(4, text=None, edited=True, video={'file_id': 'new', 'file_unique_id': 'new-video'}))
+        await self.webhook(deleted(5, 501))
+
+        posts = self.posts()
+        self.assertEqual(len(posts), 2)
+        self.assertIn('Old:\nСтарая подпись\nNew:', plain(posts[0]['text']))
+        videos = [params['video'] for method, params in self.requests if method == 'sendVideo']
+        self.assertEqual(videos, ['old', 'new', 'new'])
+
+    async def test_reply_to_temporary_media_is_still_tracked_for_edits_and_deletion(self):
+        await self.start_app('all')
+        reply = {'has_protected_content': True, 'message_id': 500, 'photo': [{'file_id': 'quoted'}]}
+        await self.webhook(message(1, reply_to_message=reply, text='Ответ'))
+        await self.webhook(message(2, reply_to_message=reply, text='Правка', edited=True))
+        await self.webhook(deleted(3, 501))
+        self.assertEqual([plain(post['text']) for post in self.posts()], [
+            '@sender_one изменил сообщение:\nOld:\nОтвет\nNew:\nПравка',
+            '@sender_one удалил сообщение:\nПравка',
+        ])
+
+    async def test_temporary_upload_keeps_file_extensions_and_labels_uncaptioned_media(self):
+        await self.start_app('all')
+        self.file_paths.update({
+            'photo': 'photos/file.jpg', 'video': 'videos/video.mp4', 'animation': 'animations/clip.gif',
+            'audio': 'music/track.mp3', 'voice': 'voice/note.oga', 'video_note': 'video_notes/note.mp4',
+            'sticker': 'stickers/sticker.tgs', 'document': 'documents/file_4.pdf',
+            'live_photo': 'videos/live.mp4', 'still': 'photos/frame.jpg',
+        })
+        for index, (field, _, data) in enumerate(MEDIA, 1):
+            await self.webhook(message(index, text=None, message_id=index,
+                                       has_protected_content=True, **{field: data}))
+        uploads = {method: params for method, params in self.requests if isinstance(params, bytes)}
+        self.assertEqual(list(uploads), [method for _, method, _ in MEDIA])
+        self.assertIn(b'filename="note.oga"', uploads['sendVoice'])
+        self.assertIn(b'filename="note.mp4"', uploads['sendVideoNote'])
+        self.assertIn(b'filename="sticker.tgs"', uploads['sendSticker'])
+        self.assertIn(b'filename="report.pdf"', uploads['sendDocument'])
+        self.assertIn(b'name="live_photo"; filename="live.mp4"', uploads['sendLivePhoto'])
+        self.assertIn(b'name="photo"; filename="frame.jpg"', uploads['sendLivePhoto'])
+        self.assertEqual(len(self.posts()), 2)
+
+    async def test_temporary_files_can_be_sent_by_file_id_when_download_is_unavailable(self):
+        await self.start_app('all')
+        self.file_paths['large'] = None
+        with patch('open_spy_bot.telegram.asyncio.sleep', return_value=None):
+            await self.webhook(message(1, text=None, has_protected_content=True,
+                                       caption='Сохрани документ', document={'file_id': 'large'}))
+        self.assertEqual(self.downloads, [])
+        self.assertEqual([params for method, params in self.requests if method == 'sendDocument'], [{
+            'chat_id': USER, 'document': 'large', 'parse_mode': 'HTML',
+            'caption': '<b>@sender_one отправил временное сообщение:</b>\nСохрани документ',
+        }])
+
+    async def test_temporary_file_retries_if_download_has_a_transient_failure(self):
+        await self.start_app('all')
+        self.media_errors['getFile'] = [500, 500, 500]
+        self.media_errors['sendVoice'] = [400]
+        event = message(1, text=None, has_protected_content=True, voice={'file_id': 'short-lived'})
+        with patch('open_spy_bot.telegram.asyncio.sleep', return_value=None):
+            with self.assertLogs('open_spy_bot.__main__', level='WARNING'):
+                await self.webhook(event, status=503)
+        await self.webhook(event)
+        sent = [payload for method, payload in self.requests if method == 'sendVoice']
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]['voice'], 'short-lived')
+        self.assertIn(b'file-bytes', sent[1])
+        self.assertFalse(self.posts())
+
+    async def test_unavailable_file_does_not_discard_the_rest_of_a_deletion(self):
+        await self.start_app('all')
+        self.file_paths['gone'] = None
+        self.media_errors['sendVideo'] = [400]
+        await self.webhook(message(1, text=None, video={'file_id': 'gone'}, caption='Важная подпись'))
+        await self.webhook(message(2, message_id=502, text='Следующее сообщение'))
+        await self.webhook(deleted(3, 501, 502))
+        self.assertEqual(len(self.posts()), 2)
+        self.assertIn('Важная подпись', self.posts()[0]['text'])
+        self.assertIn('недоступно', self.posts()[0]['text'])
+        self.assertIn('Следующее сообщение', self.posts()[1]['text'])
+
+    async def test_media_retry_does_not_duplicate_notifications_already_sent(self):
+        await self.start_app('all')
+        self.media_errors['sendVideo'] = [429]
+        await self.webhook(message(1, message_id=501, text=None, photo=[{'file_id': 'saved'}]))
+        await self.webhook(message(2, message_id=502, text=None, video={'file_id': 'retry'}))
+        event = deleted(3, 501, 502)
+        with self.assertLogs('open_spy_bot.__main__', level='WARNING'):
+            await self.webhook(event, status=503)
+        await self.webhook(event)
+        self.assertEqual([method for method, _ in self.requests if method.startswith('send')],
+                         ['sendPhoto', 'sendVideo', 'sendVideo'])
+
+    async def test_max_length_caption_is_preserved_when_the_heading_does_not_fit(self):
+        await self.start_app('all')
+        caption = '🌍' * 512
+        await self.webhook(message(1, text=None, caption=caption, photo=[{'file_id': 'saved'}]))
+        await self.webhook(deleted(2, 501))
+        self.assertIn(caption, self.posts()[0]['text'])
+        photo = next(params for method, params in self.requests if method == 'sendPhoto')
+        self.assertNotIn('caption', photo)
+
+    async def test_missing_temporary_content_explains_how_to_retry_from_a_reply(self):
+        await self.start_app('all')
+        event = message(1, text=None, has_protected_content=True)
+        await self.webhook(event)
+        await self.webhook(event)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertIn('Telegram не передал', self.posts()[0]['text'])
+        self.assertIn('Ответьте', self.posts()[0]['text'])
+
+    async def test_deleted_non_file_content_keeps_its_details(self):
+        await self.start_app('all')
+        cases = (
+            ({'contact': {'first_name': 'Иван', 'last_name': 'Иванов', 'phone_number': '+70000000000'}},
+             'Иван Иванов'),
+            ({'location': {'latitude': 55.75, 'longitude': 37.61}}, '55.75, 37.61'),
+            ({'venue': {'title': 'Встреча', 'address': 'Улица 1',
+                        'location': {'latitude': 55.75, 'longitude': 37.61}}}, 'Улица 1'),
+            ({'poll': {'question': 'Да или нет?', 'options': [{'text': 'Да'}, {'text': 'Нет'}]}},
+             'Да или нет?'),
+            ({'dice': {'emoji': '🎲', 'value': 4}}, '🎲 4'),
+            ({'checklist': {'title': 'Покупки', 'tasks': [{'id': 1, 'text': 'Молоко'}]}}, 'Молоко'),
+            ({'story': {'id': 42, 'chat': {'id': PEER, 'username': 'sender_one'}}}, 't.me/sender_one/s/42'),
+            ({'game': {'title': 'Шахматы'}}, 'Шахматы'),
+            ({'invoice': {'title': 'Счёт за заказ'}}, 'Счёт за заказ'),
+            ({'paid_media': {'star_count': 15, 'paid_media': [{'type': 'preview'}]}}, '15'),
+            ({'rich_message': {'blocks': [{'type': 'paragraph',
+                                          'text': ['Это ', {'type': 'bold', 'text': 'абзац'}, '.']},
+                                         {'type': 'paragraph', 'text': 'Вторая строка'}]}},
+             'Это абзац.\nВторая строка'),
+            ({'widget': {'app_name': 'Приложение'}, 'caption': 'Интерактивная карточка'},
+             'Интерактивная карточка'),
+        )
+        for index, (fields, _) in enumerate(cases, 1):
+            await self.webhook(message(index, text=None, message_id=index,
+                                       has_protected_content='widget' in fields, **fields))
+        self.assertFalse(self.posts())
+        await self.webhook(deleted(20, *range(1, len(cases) + 1)))
+        self.assertEqual(len(self.posts()), 1)
+        for _, expected in cases:
+            self.assertIn(expected, plain(self.posts()[0]['text']))
