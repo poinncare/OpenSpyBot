@@ -66,6 +66,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.connections = {'test-connection': connection(user_id=user_id)}
         self.send_errors = []
         self.media_errors = {}
+        self.media_results = {}
         self.file_paths = {}
         self.downloads = []
         self.poll_advanced = asyncio.Event()
@@ -90,7 +91,7 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
             if code:
                 return httpx.Response(code, json={'ok': False, 'error_code': code})
         if method == 'sendMediaGroup' or method in {method for _, method, _ in MEDIA}:
-            return httpx.Response(200, json={'ok': True, 'result': True})
+            return httpx.Response(200, json={'ok': True, 'result': self.media_results.get(method, True)})
 
         result = True
         if method == 'getMe':
@@ -122,13 +123,47 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         headers = {'x-telegram-bot-api-secret-token': sha256(SECRET.encode()).hexdigest()} if authenticated else {}
         response = await self.client.post('/telegram/webhook', json=update, headers=headers)
         self.assertEqual(response.status_code, status if authenticated else 403)
+        self.assertEqual(response.content, b'')
+        self.assertNotIn('content-type', response.headers)
 
     async def direct(self, number, command, peer=USER):
         await self.webhook({'update_id': number, 'message': {
             'text': command, 'from': {'id': peer}, 'chat': {'id': peer, 'type': 'private'}}})
 
+    async def demo(self, number, peer=USER, **kwargs):
+        await self.webhook({'update_id': number, 'callback_query': {
+            'id': f'demo-{number}', 'data': 'demo', 'from': {'id': peer},
+            'message': {'chat': {'id': peer, 'type': 'private'}},
+        }}, **kwargs)
+
     def posts(self):
         return [params for method, params in self.requests if method == 'sendMessage']
+
+    async def test_http_status_codes_and_aggregate_traffic_do_not_expose_content(self):
+        clock = self.enterContext(patch('open_spy_bot.__main__.monotonic', return_value=100))
+        await self.start_app('all')
+        await self.webhook(message(1, text='private-sample'))
+        await self.webhook(message(2, edited=True, text='private-edit'))
+        await self.webhook(message(3), authenticated=False)
+        await self.webhook([], status=400)
+        for path, code in (('/healthz', 200), ('/not-a-route', 404), ('/telegram/webhook', 405)):
+            response = await self.client.get(path)
+            self.assertEqual(response.status_code, code)
+            self.assertEqual(response.content, b'ok\n' if path == '/healthz' else b'')
+        self.assertEqual(response.headers['allow'], 'POST')
+
+        clock.return_value += 900
+        with self.assertLogs('open_spy_bot.__main__', level='INFO') as logs:
+            await self.client.get('/healthz')
+        self.assertEqual(len(logs.records), 1)
+        report = logs.records[0].getMessage()
+        for count in ("'health': 2", "'webhook': 2", "'forbidden': 1", "'invalid': 1",
+                      "'unmatched': 2", "'api_requests': 5"):
+            self.assertIn(count, report)
+        self.assertRegex(report, r"'api_body_bytes': [1-9][0-9]*")
+        for private in ('mock-token', SECRET, 'test-connection', 'private-', 'sender_one',
+                        'not-a-route', str(USER), str(PEER)):
+            self.assertNotIn(private, report)
 
     async def test_new_text_is_silent_and_edit_alert_quotes_old_and_new_text(self):
         await self.start_app(str(PEER))
@@ -409,6 +444,72 @@ class SpyBotIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<b>Видео 3:</b> Уведомление об удалении сообщения собеседником'.encode(), payload)
         self.assertIn('<b>Бот работает даже когда вы оффлайн!</b>'.encode(), payload)
         self.assertIn(b'"parse_mode": "HTML"', payload)
+
+    async def test_static_files_are_reused_with_unchanged_captions_buttons_and_order(self):
+        await self.start_app('all')
+        self.media_results['sendPhoto'] = {'photo': [{'file_id': 'small'}, {'file_id': 'large'}]}
+        ids = ['first', 'second', 'third']
+        self.media_results['sendMediaGroup'] = [{'video': {'file_id': item}} for item in ids]
+        await self.direct(1, '/start')
+        await self.demo(2)
+        with patch('pathlib.Path.read_bytes', side_effect=AssertionError('unexpected upload')):
+            await self.direct(3, '/старт', OTHER)
+            await self.demo(4, OTHER)
+
+        original, reused = [p for method, p in self.requests if method == 'sendPhoto']
+        self.assertEqual((reused['chat_id'], reused['photo']), (OTHER, 'large'))
+        self.assertEqual(reused['parse_mode'], 'HTML')
+        self.assertIn(reused['caption'].encode(), original)
+        self.assertIn(json.dumps(reused['reply_markup'], ensure_ascii=False).encode(), original)
+        album, cached = [p for method, p in self.requests if method == 'sendMediaGroup']
+        self.assertEqual(cached['chat_id'], OTHER)
+        self.assertEqual([item['media'] for item in cached['media']], ids)
+        self.assertEqual([item['type'] for item in cached['media']], ['video'] * 3)
+        self.assertEqual(cached['media'][0]['parse_mode'], 'HTML')
+        self.assertIn(json.dumps(cached['media'][0]['caption'], ensure_ascii=False).encode(), album)
+        self.assertNotIn('caption', cached['media'][1])
+        self.assertNotIn('caption', cached['media'][2])
+
+    async def test_bad_file_references_are_replaced_and_transient_errors_do_not_force_uploads(self):
+        await self.start_app('all')
+        self.media_results['sendPhoto'] = {'photo': [{'file_id': 'old'}]}
+        self.media_results['sendMediaGroup'] = [{'video': {'file_id': str(i)}} for i in range(3)]
+        await self.direct(1, '/start')
+        await self.demo(2)
+        self.media_results['sendPhoto'] = {'photo': [{'file_id': 'new'}]}
+        self.media_errors = {'sendPhoto': [400], 'sendMediaGroup': [400, 0, 500]}
+        await self.direct(3, '/start')
+        await self.direct(4, '/start')
+        await self.demo(5)
+        with self.assertLogs('open_spy_bot.__main__', level='WARNING'):
+            await self.demo(6, status=503)
+        await self.demo(6)
+        photos = [p for method, p in self.requests if method == 'sendPhoto']
+        self.assertEqual([isinstance(p, bytes) for p in photos], [True, False, True, False])
+        self.assertEqual(photos[-1]['photo'], 'new')
+        albums = [p for method, p in self.requests if method == 'sendMediaGroup']
+        self.assertEqual([isinstance(p, bytes) for p in albums], [True, False, True, False, False])
+
+    async def test_redelivery_is_silent_but_real_repeated_commands_still_work(self):
+        await self.start_app('all')
+        await asyncio.gather(self.direct(1, '/start'), self.direct(1, '/start'))
+        await self.direct(2, '/start')
+        await asyncio.gather(self.demo(3), self.demo(3))
+        await self.demo(4)
+        methods = [method for method, _ in self.requests]
+        for method in ('sendPhoto', 'sendMediaGroup', 'answerCallbackQuery'):
+            self.assertEqual(methods.count(method), 2)
+
+    async def test_partial_album_result_does_not_cache_an_incomplete_demo(self):
+        await self.start_app('all')
+        self.media_results['sendMediaGroup'] = [{'video': {'file_id': 'one'}}, {}, {'video': {}}]
+        await self.demo(1)
+        await self.demo(2)
+        albums = [p for method, p in self.requests if method == 'sendMediaGroup']
+        self.assertEqual(len(albums), 2)
+        for album in albums:
+            self.assertIsInstance(album, bytes)
+            self.assertEqual(album.count(b'filename="demo-'), 3)
 
     async def test_temporary_messages_are_forwarded_immediately(self):
         await self.start_app(str(PEER))

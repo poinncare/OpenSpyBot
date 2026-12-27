@@ -3,22 +3,50 @@ import hmac
 import json
 import logging
 import os
+from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
 from dotenv import load_dotenv
 from starlette.applications import Starlette
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, Response
 from starlette.routing import Route
 
 from .bot import COMMANDS, Bot
-from .spy_bot import positive_id
 from .telegram import Telegram, TelegramError
 
 log = logging.getLogger(__name__)
+
+
+class TrafficStats:
+    """Only count fixed categories and payload bytes, never paths or message data."""
+
+    def __init__(self):
+        self.totals = Counter()
+        self.since = monotonic()
+
+    async def telegram_request(self, request):
+        self.totals['api_requests'] += 1
+        self.totals['api_body_bytes'] += int(request.headers.get('content-length', 0))
+
+    def count(self, category):
+        self.totals[category] += 1
+        if monotonic() - self.since >= 900:
+            self.report()
+
+    def reply(self, category, status=200, *, headers=None):
+        self.count(category)
+        return Response(status_code=status, headers=headers)
+
+    def report(self):
+        if self.totals:
+            log.info('Traffic over %ds: %s', monotonic() - self.since, dict(self.totals))
+            self.totals.clear()
+            self.since = monotonic()
 
 
 async def poll(bot):
@@ -48,10 +76,12 @@ def create_app(token, public_url='', secret='', *,
         if len(secret) < 32:
             raise ValueError('Set WEBHOOK_SECRET to a random value of at least 32 characters')
     webhook_key = sha256(secret.encode()).hexdigest()
+    traffic = TrafficStats()
 
     @asynccontextmanager
     async def lifespan(app):
-        async with httpx.AsyncClient(timeout=35, transport=transport, trust_env=False) as http:
+        hooks = {'request': [traffic.telegram_request]} if public_url else {}
+        async with httpx.AsyncClient(timeout=35, transport=transport, trust_env=False, event_hooks=hooks) as http:
             telegram = Telegram(token, http)
             identity = await telegram.call('getMe')
             bot = Bot(identity['username'], telegram, chat_ids, excluded_chat_ids,
@@ -69,36 +99,41 @@ def create_app(token, public_url='', secret='', *,
             try:
                 yield
             finally:
+                traffic.report()
                 if polling:
                     polling.cancel()
                     with suppress(asyncio.CancelledError):
                         await polling
 
     async def health(_):
+        traffic.count('health')
         return PlainTextResponse('ok\n')
+
+    async def unknown(_, exc):
+        return traffic.reply('unmatched', exc.status_code, headers=exc.headers)
 
     async def webhook(request):
         supplied = request.headers.get('x-telegram-bot-api-secret-token', '')
         if not public_url or not hmac.compare_digest(supplied.encode(), webhook_key.encode()):
-            return PlainTextResponse('Forbidden', status_code=403)
+            return traffic.reply('forbidden', 403)
         try:
             update = await request.json()
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return PlainTextResponse('Bad request', status_code=400)
+            return traffic.reply('invalid', 400)
         if not isinstance(update, dict):
-            return PlainTextResponse('Bad request', status_code=400)
+            return traffic.reply('invalid', 400)
         try:
             await request.app.state.bot.update(update)
         except TelegramError as exc:
             log.warning('%s', exc)
             if exc.retryable:
-                return PlainTextResponse('Retry', status_code=503)
+                return traffic.reply('retry', 503)
         except Exception as exc:
             log.warning('Update will be retried (%s)', type(exc).__name__)
-            return PlainTextResponse('Retry', status_code=503)
-        return PlainTextResponse('ok\n')
+            return traffic.reply('retry', 503)
+        return traffic.reply('webhook')
 
-    return Starlette(lifespan=lifespan, routes=[
+    return Starlette(lifespan=lifespan, exception_handlers={404: unknown, 405: unknown}, routes=[
         Route('/healthz', health),
         Route('/telegram/webhook', webhook, methods=['POST']),
     ])
@@ -134,7 +169,7 @@ def main():
                      chat_ids=parse_chat_ids(os.getenv('SPY_BOT_CHAT_IDS', 'all')),
                      excluded_chat_ids=excluded, business_trace_until=trace_until)
     uvicorn.run(app, host='0.0.0.0' if public_url else '127.0.0.1', port=int(os.getenv('PORT', '8000')),
-                access_log=False)
+                access_log=False, server_header=False)
 
 
 if __name__ == '__main__':

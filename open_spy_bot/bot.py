@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections import deque
 from functools import partial
 from hashlib import blake2s
 from html import escape
@@ -7,6 +8,7 @@ from pathlib import Path
 from secrets import token_bytes
 from time import time
 
+from .message_content import photo_size
 from .spy_bot import BUSINESS_UPDATES, SpyBot, positive_id
 from .telegram import TelegramError
 
@@ -54,6 +56,10 @@ class Bot:
         self.notifications_enabled = chat_ids is None or bool(chat_ids - excluded_chat_ids)
         self.spies = {}
         self.connection_lock = asyncio.Lock()
+        self.welcome_photo = None
+        self.demo_videos = ()
+        self.command_lock = asyncio.Lock()
+        self.completed_commands = deque(maxlen=512)
         self.allowed_updates = (*UPDATES, *BUSINESS_UPDATES) if self.notifications_enabled else UPDATES
         self.business_trace_until = business_trace_until
         self.trace_key = token_bytes(16)
@@ -67,21 +73,61 @@ class Bot:
                 and chat.get('type') == 'private')
 
     async def display_welcome(self, chat_id):
-        await self.telegram.call(
-            'sendPhoto', chat_id=chat_id, caption=WELCOME_TEXT.format(username=escape(self.username)),
-            parse_mode='HTML', reply_markup=WELCOME_BUTTONS,
-            files={'photo': (WELCOME_IMAGE.name, WELCOME_IMAGE.read_bytes(), 'image/png')},
-        )
+        params = dict(chat_id=chat_id, caption=WELCOME_TEXT.format(username=escape(self.username)),
+                      parse_mode='HTML', reply_markup=WELCOME_BUTTONS)
+        if self.welcome_photo:
+            try:
+                await self.telegram.call('sendPhoto', photo=self.welcome_photo, **params)
+                return
+            except TelegramError as exc:
+                if not exc.file_unavailable:
+                    raise
+                self.welcome_photo = None
+        files = {'photo': (WELCOME_IMAGE.name, WELCOME_IMAGE.read_bytes(), 'image/png')}
+        sent = await self.telegram.call('sendPhoto', files=files, **params)
+        if isinstance(sent, dict):
+            self.welcome_photo = photo_size(sent.get('photo')).get('file_id')
 
     async def send_demo(self, chat_id):
-        files = {}
-        media = []
-        for number, name in enumerate(DEMO_FILES, start=1):
-            attachment = f'video{number}'
-            files[attachment] = (name, (ASSETS / name).read_bytes(), 'video/mp4')
-            media.append({'type': 'video', 'media': f'attach://{attachment}'})
-        media[0].update(caption=DEMO_TEXT, parse_mode='HTML')
-        await self.telegram.call('sendMediaGroup', chat_id=chat_id, files=files, media=media)
+        def album(references):
+            media = [{'type': 'video', 'media': ref} for ref in references]
+            media[0].update(caption=DEMO_TEXT, parse_mode='HTML')
+            return media
+
+        if self.demo_videos:
+            try:
+                await self.telegram.call('sendMediaGroup', chat_id=chat_id, media=album(self.demo_videos))
+                return
+            except TelegramError as exc:
+                if not exc.file_unavailable:
+                    raise
+                self.demo_videos = ()
+        files = {f'video{i}': (name, (ASSETS / name).read_bytes(), 'video/mp4')
+                 for i, name in enumerate(DEMO_FILES, start=1)}
+        sent = await self.telegram.call('sendMediaGroup', chat_id=chat_id, files=files,
+                                        media=album(f'attach://{key}' for key in files))
+        if isinstance(sent, list) and len(sent) == len(DEMO_FILES):
+            ids = tuple(item['video'].get('file_id') for item in sent
+                        if isinstance(item, dict) and isinstance(item.get('video'), dict))
+            if len(ids) == len(DEMO_FILES) and all(isinstance(ref, str) and ref for ref in ids):
+                self.demo_videos = ids
+
+    async def _show_command(self, update_id, chat_id, query=None):
+        # Redelivery has the same update_id. A second tap always has a new one.
+        async with self.command_lock:
+            if update_id in self.completed_commands:
+                return
+            if query is None:
+                await self.display_welcome(chat_id)
+            else:
+                try:
+                    await self.telegram.call('answerCallbackQuery', callback_query_id=query['id'])
+                except TelegramError as exc:
+                    if exc.code != 400:
+                        raise
+                await self.send_demo(chat_id)
+            if positive_id(update_id):
+                self.completed_commands.append(update_id)
 
     def _trace_business(self, kind, connection_id, outcome):
         if time() >= self.business_trace_until:
@@ -154,12 +200,7 @@ class Bot:
             query = update['callback_query']
             chat = query.get('message', {}).get('chat', {})
             if query.get('data') == 'demo' and self.private_user(query.get('from', {}), chat):
-                try:
-                    await self.telegram.call('answerCallbackQuery', callback_query_id=query['id'])
-                except TelegramError as exc:
-                    if exc.code != 400:
-                        raise
-                await self.send_demo(chat['id'])
+                await self._show_command(update.get('update_id'), chat['id'], query)
             return
 
         message = update.get('message', {})
@@ -169,4 +210,4 @@ class Bot:
         words = message.get('text', '').split(maxsplit=1)
         command = words[0].split('@', 1)[0] if words else ''
         if command in ('/start', '/старт'):
-            await self.display_welcome(chat['id'])
+            await self._show_command(update.get('update_id'), chat['id'])
